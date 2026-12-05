@@ -1,0 +1,224 @@
+# bridge/frame.idl
+# Single source of truth for Java/C++ fixed-layout scene & frame data.
+# Generate with: python tools/gen_structs.py
+# Verify in CI with: python tools/gen_structs.py --check
+#
+# Rules:
+#   - Only fixed-layout structs. No variable-length fields; use fixed arrays + count.
+#   - C ABI natural alignment; generator inserts the same offsets on both sides.
+#   - Bump `version` on ANY layout change. Bump `magic` only on incompatible rewrites.
+#   - Structs must be declared before use (no forward references).
+#   - All v3 identifiers (blockstate / model / material / texture) are u32.
+#   - All v3 section coordinates are strictly signed section units (sx, sy, sz).
+
+version 3
+magic 0x4D435054
+
+struct Vec3 {
+  f32 x;
+  f32 y;
+  f32 z;
+}
+
+struct Mat4 {
+  f32 m[16];
+}
+
+# ---- Legacy v2 structs retained during incremental migration ----
+
+struct CameraData {
+  Mat4 view;
+  Mat4 projection;
+  Vec3 position;
+  f32 game_time;
+  u32 weather;
+}
+
+struct Rect {
+  i32 x;
+  i32 y;
+  u32 width;
+  u32 height;
+}
+
+struct FrameHeader {
+  u32 magic;
+  u32 version;
+  u32 frame_index;
+  u32 byte_size;
+}
+
+struct BlockUpdate {
+  u32 local_index;
+  u32 block_id;
+}
+
+struct SectionDelta {
+  i32 section_x;
+  i32 section_y;
+  i32 section_z;
+  u32 update_count;
+  BlockUpdate updates[64];
+}
+
+struct SectionFull {
+  i32 section_x;
+  i32 section_y;
+  i32 section_z;
+  u8 blocks[4096];
+}
+
+struct EntityInstance {
+  Mat4 transform;
+  u32 model_id;
+  u32 material_id;
+  u32 flags;
+}
+
+struct ParticleInstance {
+  Vec3 position;
+  f32 life;
+  u32 texture_id;
+  u32 color;
+}
+
+struct MaterialDef {
+  u32 id;
+  f32 roughness;
+  f32 metallic;
+  u32 flags;
+}
+
+struct FrameData {
+  FrameHeader header;
+  CameraData camera;
+  Rect viewport;
+}
+
+# ---- Formal v3 scene contract: u32 IDs, dual-epoch, paged transactions, temporal camera ----
+
+struct ObjectHandle {
+  u32 index;
+  u32 generation;
+}
+
+struct PageHeader {
+  u32 magic;
+  u32 version;
+  u32 payload_type;
+  u32 record_count;
+  u64 world_epoch;
+  u64 resource_epoch;
+  u64 transaction_id;
+  u32 page_index;
+  u32 total_pages;
+  u64 object_revision;
+}
+
+struct CameraPose {
+  Mat4 view;
+  Mat4 projection;
+  Mat4 inv_view;
+  Mat4 inv_projection;
+  Vec3 position;
+  f32 tan_half_fov_y;
+  f32 near_plane;
+  f32 far_plane;
+  f32 jitter_x;
+  f32 jitter_y;
+}
+
+struct FirstPersonView {
+  Mat4 view;
+  Mat4 projection;
+  Mat4 prev_view;
+  Mat4 prev_projection;
+  u32 visible;
+  u32 flags;
+}
+
+struct FrameSnapshot {
+  PageHeader header;
+  u64 frame_sequence;
+  CameraPose current_camera;
+  CameraPose previous_camera;
+  FirstPersonView first_person;
+  Vec3 sun_direction;
+  f32 exposure;
+  Vec3 sky_zenith;
+  f32 game_time;
+  Vec3 sky_horizon;
+  u32 weather_flags;
+  u32 history_reset_flags;
+  u32 render_width;
+  u32 render_height;
+  u32 output_width;
+  u32 output_height;
+  u32 reserved;
+}
+
+struct SectionCoord {
+  i32 sec_x;
+  i32 sec_y;
+  i32 sec_z;
+  u32 flags;
+}
+
+# Full 16^3 section split across 4 fixed pages of 1024 u32 blockstate IDs.
+struct SectionFullPage {
+  PageHeader header;
+  SectionCoord coord;
+  u32 offset;
+  u32 count;
+  u32 blockstate_ids[1024];
+}
+
+struct BlockStateDelta {
+  u32 local_index;
+  u32 blockstate_id;
+}
+
+struct SectionDeltaPage {
+  PageHeader header;
+  SectionCoord coord;
+  BlockStateDelta updates[256];
+}
+
+struct SectionUnloadBatch {
+  PageHeader header;
+  SectionCoord coords[128];
+}
+
+struct MaterialRecord {
+  u32 material_id;
+  u32 alpha_mode;
+  u32 flags;
+  u32 albedo_tex_id;
+  f32 albedo_r;
+  f32 albedo_g;
+  f32 albedo_b;
+  f32 roughness;
+  f32 emissive_r;
+  f32 emissive_g;
+  f32 emissive_b;
+  f32 metallic;
+  f32 absorption_r;
+  f32 absorption_g;
+  f32 absorption_b;
+  f32 ior;
+}
+
+struct EntityStateRecord {
+  ObjectHandle handle;
+  u32 model_id;
+  u32 material_override_id;
+  Mat4 current_transform;
+  Mat4 previous_transform;
+  u32 visibility_flags;
+  u32 reserved;
+}
+
+struct EntityDeleteBatch {
+  PageHeader header;
+  ObjectHandle handles[128];
+}

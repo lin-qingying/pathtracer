@@ -1,0 +1,13 @@
+# Target labels
+ ShaderMake
+# Source files and their labels
+D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/CMakeFiles/ShaderMake
+D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/CMakeFiles/ShaderMake.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/CMakeFiles/ShaderMake-complete.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-build.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-configure.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-download.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-install.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-mkdir.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-patch.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-update.rule

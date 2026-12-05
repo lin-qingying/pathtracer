@@ -1,0 +1,33 @@
+{
+	"schemaVersion": 1,
+	"id": "minecraft-pathtracer",
+	"version": "${version}",
+	"name": "Minecraft Path Tracer",
+	"description": "Physically based path-traced renderer (M0 probe).",
+	"authors": [
+		"WorkBuddy"
+	],
+	"license": "CC0-1.0",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"com.minecraftpathtracer.client.PathTracerClient"
+		]
+	},
+	"mixins": [
+		{
+			"config": "minecraft-pathtracer.client.mixins.json",
+			"environment": "client"
+		},
+		{
+			"config": "minecraft-pathtracer.hook.mixins.json",
+			"environment": "client"
+		}
+	],
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.3",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}

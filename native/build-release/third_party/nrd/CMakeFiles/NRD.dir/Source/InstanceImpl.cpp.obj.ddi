@@ -1,0 +1,14 @@
+{
+    "version": 1,
+    "revision": 0,
+    "rules": [
+        {
+            "primary-output": "third_party\\nrd\\CMakeFiles\\NRD.dir\\Source\\InstanceImpl.cpp.obj",
+            "outputs": [
+                "D:\\code\\minecraft-pathtracer\\native\\build-release\\vc140.pdb",
+                "third_party\\nrd\\CMakeFiles\\NRD.dir\\Source\\InstanceImpl.cpp.obj.ddi"
+            ],
+            "requires": []
+        }
+    ]
+}

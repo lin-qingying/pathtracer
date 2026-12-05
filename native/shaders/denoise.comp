@@ -1,0 +1,53 @@
+#version 460
+
+// A-Trous wavelet denoising pass (M3), guided by G-buffer normal + depth.
+// One dispatch applies one kernel scale (cfg.x = hole distance, 1/2/4...).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) readonly uniform image2D uIn;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D uOut;
+layout(set = 0, binding = 2, rgba16f) readonly uniform image2D uGbuf;
+
+layout(set = 0, binding = 3) uniform Cfg {
+    vec4 cfg;   // x = step, y = luminance sigma, z = unused, w = unused
+};
+
+const float kKernel[3] = float[3](0.375, 0.25, 0.0625);  // B3 spline
+
+void main() {
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(uIn);
+    if (pix.x >= size.x || pix.y >= size.y) return;
+
+    vec4 c0 = imageLoad(uIn, pix);
+    vec4 g0 = imageLoad(uGbuf, pix);
+    if (g0.a < 0.0) {
+        imageStore(uOut, pix, c0);  // sky passes through untouched
+        return;
+    }
+
+    float lum0 = dot(c0.rgb, vec3(0.2126, 0.7152, 0.0722));
+    vec3 sum = c0.rgb;
+    float wSum = 1.0;
+    int step = int(cfg.x + 0.5);
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 q = pix + ivec2(dx, dy) * step;
+            if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) continue;
+            vec4 g = imageLoad(uGbuf, q);
+            if (g.a < 0.0) continue;
+            float nw = max(0.0, dot(g0.xyz, g.xyz));
+            float dw = exp(-abs(g0.a - g.a) / (0.05 * max(g0.a, 0.1)));
+            vec3 c = imageLoad(uIn, q).rgb;
+            float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            float lw = exp(-abs(lum - lum0) / max(cfg.y, 0.001));
+            float w = kKernel[abs(dx)] * kKernel[abs(dy)] * nw * dw * lw;
+            sum += c * w;
+            wSum += w;
+        }
+    }
+    imageStore(uOut, pix, vec4(sum / wSum, 1.0));
+}

@@ -1,0 +1,37 @@
+{
+	"sources" : 
+	[
+		{
+			"file" : "D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/CMakeFiles/ShaderMake-build"
+		},
+		{
+			"file" : "D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/CMakeFiles/ShaderMake-build.rule"
+		},
+		{
+			"file" : "D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-build.rule"
+		},
+		{
+			"file" : "D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-configure.rule"
+		},
+		{
+			"file" : "D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-patch.rule"
+		},
+		{
+			"file" : "D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-update.rule"
+		},
+		{
+			"file" : "D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-download.rule"
+		},
+		{
+			"file" : "D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/ShaderMake-prefix/src/ShaderMake-stamp/ShaderMake-mkdir.rule"
+		}
+	],
+	"target" : 
+	{
+		"labels" : 
+		[
+			"ShaderMake"
+		],
+		"name" : "ShaderMake-build"
+	}
+}

@@ -1,0 +1,22 @@
+Compiled from "GpuTexture.java"
+public interface com.mojang.renderpearl.api.textures.GpuTexture extends com.mojang.renderpearl.util.UncheckedAutoCloseable {
+  public static final int USAGE_COPY_DST = 1;
+  public static final int USAGE_COPY_SRC = 2;
+  public static final int USAGE_TEXTURE_BINDING = 4;
+  public static final int USAGE_RENDER_ATTACHMENT = 8;
+  public static final int USAGE_CUBEMAP_COMPATIBLE = 16;
+  public abstract int getWidth(int);
+  public abstract int getHeight(int);
+  public abstract int getDepthOrLayers();
+  public abstract int getMipLevels();
+  public abstract com.mojang.renderpearl.api.GpuFormat getFormat();
+  public abstract int usage();
+  public abstract java.lang.String getLabel();
+  public abstract boolean isClosed();
+}
+Compiled from "GpuTexture.java"
+public interface com.mojang.renderpearl.api.textures.GpuTexture$Usage extends java.lang.annotation.Annotation {
+}
+Compiled from "GpuBuffer.java"
+public interface com.mojang.renderpearl.api.buffers.GpuBuffer$Usage extends java.lang.annotation.Annotation {
+}

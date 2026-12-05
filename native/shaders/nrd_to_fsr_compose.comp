@@ -1,0 +1,93 @@
+#version 460
+
+// 将官方 NRD RELAX 降噪后的 Diffuse/Specular 与天空背景（viewZ > denoisingRange）合成为
+// 线性 HDR 图像，作为官方 AMD FidelityFX FSR 2 Vulkan 后端的输入颜色与 NDC 深度。
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D uDenoisedDiff;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D uDenoisedSpec;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D uRawDiff;
+layout(set = 0, binding = 3, r32f)    uniform readonly image2D uViewZ;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uHdrComposed;
+layout(set = 0, binding = 5, r32f)    uniform writeonly image2D uNdcDepth;
+layout(set = 0, binding = 6, rgba16f) uniform readonly image2D uPrimaryAlbedo;
+layout(set = 0, binding = 7, r8)      uniform writeonly image2D uReactiveMask;
+layout(set = 0, binding = 8, rgba16f) uniform readonly image2D uWeatherOverlay;
+
+layout(push_constant) uniform ComposeParams {
+    uint width;
+    uint height;
+    float zNear;
+    float zFar;
+    float denoisingRange;
+    float exposure;
+    uint useDenoised;
+    uint pad;
+} pc;
+
+void main() {
+    uvec2 pix = gl_GlobalInvocationID.xy;
+    if (pix.x >= pc.width || pix.y >= pc.height) return;
+
+    float vz = imageLoad(uViewZ, ivec2(pix)).r;
+    vec3 hdr;
+    float ndcDepth;
+    float reactive = 0.0;
+
+    if (vz < 0.0) {
+        // 第一人称 ViewModel（viewZ = -1.0）：直接取确定性零噪点着色输出，标记前景极近深度与高 Reactive 权重，杜绝行走时 NRD/FSR2 抖动！
+        hdr = imageLoad(uRawDiff, ivec2(pix)).rgb;
+        ndcDepth = 0.01;
+        reactive = 0.95;
+    } else if (vz >= pc.denoisingRange || vz <= 0.0) {
+        // 天空像素：NRD 规范忽略 viewZ > denoisingRange，直接保留主光追产出的真实物理天空辐射
+        hdr = imageLoad(uRawDiff, ivec2(pix)).rgb;
+        ndcDepth = 1.0;
+        reactive = 0.0;
+    } else {
+        vec4 albPack = imageLoad(uPrimaryAlbedo, ivec2(pix));
+        vec3 alb = max(albPack.rgb, vec3(0.0));
+        reactive = clamp(albPack.a, 0.0, 1.0);
+        if (pc.useDenoised != 0u) {
+            vec3 rawDiff = max(imageLoad(uRawDiff, ivec2(pix)).rgb, vec3(0.0));
+            if (reactive >= 0.91) {
+                // 确定性零噪点程序化特效（末地传送门星海 / 动态火焰 / 地狱传送门能量膜）：绕过 NRD 空间模糊，100% 保留锐利星点与火舌！
+                hdr = rawDiff;
+            } else {
+                // Albedo 解调后经 NRD RELAX 降噪的纯光照在此重新乘回锐利 16x16 纹理 Albedo，保留像素艺术锐度
+                vec3 d = max(imageLoad(uDenoisedDiff, ivec2(pix)).rgb, vec3(0.0));
+                vec3 s = max(imageLoad(uDenoisedSpec, ivec2(pix)).rgb, vec3(0.0));
+                hdr = d * alb + s;
+                // 保护极细高能分形闪电等离子主干与毛细支脉（>14 HDR）不被 NRD Anti-Firefly 误削或涂抹
+                if (max(rawDiff.r, max(rawDiff.g, rawDiff.b)) > 14.0) {
+                    hdr = max(hdr, rawDiff);
+                    reactive = 0.98;
+                } else {
+                    // 光照突变自适应 FSR 2 Reactive 保护：开关灯/破块/火光变化时立刻丢弃陈旧超分历史，彻底根治光效残影！
+                    float rawLum = dot(rawDiff * alb, vec3(0.2126, 0.7152, 0.0722));
+                    float denLum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+                    float relJump = abs(rawLum - denLum) / max(max(rawLum, denLum) + 0.35, 0.35);
+                    reactive = max(reactive, smoothstep(0.45, 1.35, relJump) * 0.80);
+                }
+            }
+        } else {
+            hdr = max(imageLoad(uRawDiff, ivec2(pix)).rgb, vec3(0.0)) * alb;
+        }
+        float clampedZ = clamp(vz, pc.zNear, pc.zFar);
+        ndcDepth = clamp((pc.zFar * (clampedZ - pc.zNear)) / max(clampedZ * (pc.zFar - pc.zNear), 1e-6), 0.0, 1.0);
+    }
+
+    // 在 NRD RELAX 降噪之后锐利叠加 3D 世界空间光追雨滴/飘雪 + 3D 雷电紫罗兰大气散射（零 NRD 涂抹、零闪烁！）
+    vec4 weather = imageLoad(uWeatherOverlay, ivec2(pix));
+    float weatherLum = weather.r + weather.g + weather.b;
+    if ((weather.a > 1e-4 || weatherLum > 1e-4) && vz >= 0.0) {
+        hdr = hdr * (1.0 - clamp(weather.a, 0.0, 0.85)) + weather.rgb;
+        reactive = max(reactive, clamp(weather.a * 2.5, 0.0, 0.95));
+    }
+
+    // 防止异常值传播至 FSR 2
+    if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
+    imageStore(uHdrComposed, ivec2(pix), vec4(hdr * max(pc.exposure, 0.01), 1.0));
+    imageStore(uNdcDepth, ivec2(pix), vec4(ndcDepth, 0.0, 0.0, 0.0));
+    imageStore(uReactiveMask, ivec2(pix), vec4(reactive, 0.0, 0.0, 0.0));
+}

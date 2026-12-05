@@ -1,0 +1,209 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// 原生 100% 全分辨率体积介质合成着色器（Froxel 体积光/雾气 + 真 3D 世界空间雨雪/维度孢子 + 大气透视）
+// 在 0 降噪、0 超分模糊的前提下，将统一三维 Froxel 散射场与锐利 3D 雨雪直接合成至原生分辨率 uHdrColor。
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "optical_common.glsl"
+
+// 真 3D 世界空间云层驱动 DDA 光追雨滴与飘雪（原生 1080p 锐利如刀，零 NRD 涂抹竖条！）
+vec4 traceWorldSpacePrecipNative(vec3 rayO, vec3 rayD, float maxDist, float timeSec,
+                                 float rainAmt, float thunderAmt, bool isSnow, bool lightningFlash) {
+    float maxT = min(maxDist, 14.0);
+    if (maxT <= 0.5) return vec4(0.0);
+
+    vec3 midP = rayO + rayD * min(maxT * 0.45, 6.5);
+    if (midP.y > 162.0) return vec4(0.0);
+    float macroRain = sampleCloudShadowFast(vec3(midP.x, 180.0, midP.z), timeSec, rainAmt);
+    float localRain = clamp(smoothstep(0.06, 0.44, macroRain) * rainAmt, 0.0, 1.0);
+    if (localRain <= 0.02) return vec4(0.0);
+
+    float gustAng = sin(timeSec * 0.13) * 1.45 + cos(timeSec * 0.052) * 1.05;
+    float gustMag = (isSnow ? 0.24 : 0.18) * (0.28 + 0.72 * (0.5 + 0.5 * sin(timeSec * 0.27))) * (0.55 + 0.45 * thunderAmt);
+    vec2 windSlope = vec2(cos(gustAng), sin(gustAng)) * gustMag;
+
+    vec3 cellSz = isSnow ? vec3(0.90) : vec3(0.74, 1.28, 0.74);
+    float vFall = isSnow ? 1.55 : 13.6;
+
+    vec3 sO = vec3(rayO.x - rayO.y * windSlope.x, rayO.y, rayO.z - rayO.y * windSlope.y);
+    vec3 sD = vec3(rayD.x - rayD.y * windSlope.x, rayD.y, rayD.z - rayD.y * windSlope.y);
+    vec3 gO = vec3(sO.x, sO.y + timeSec * vFall, sO.z) / cellSz;
+    vec3 gD = sD / cellSz;
+    vec3 safeGD = vec3(
+        abs(gD.x) < 1e-5 ? (gD.x >= 0.0 ? 1e-5 : -1e-5) : gD.x,
+        abs(gD.y) < 1e-5 ? (gD.y >= 0.0 ? 1e-5 : -1e-5) : gD.y,
+        abs(gD.z) < 1e-5 ? (gD.z >= 0.0 ? 1e-5 : -1e-5) : gD.z);
+    vec3 invGD = 1.0 / safeGD;
+    ivec3 stepDir = ivec3(greaterThanEqual(safeGD, vec3(0.0))) * 2 - 1;
+    vec3 tDelta = abs(invGD);
+
+    float tCurr = 0.45;
+    vec3 pStart = gO + safeGD * tCurr;
+    ivec3 cell = ivec3(floor(pStart));
+    vec3 tMaxV = tCurr + (vec3(cell) + vec3(greaterThanEqual(safeGD, vec3(0.0))) - pStart) * invGD;
+
+    float spawnProb = mix(0.0, 0.90, localRain);
+    vec3 accum = vec3(0.0);
+    float trans = 1.0;
+
+    for (int st = 0; st < 10; ++st) {
+        float tNext = min(tMaxV.x, min(tMaxV.y, tMaxV.z));
+        float tSegEnd = min(tNext, maxT);
+        vec3 rnd = hash33i(cell + ivec3(1009, 2027, 3037));
+        float tApprox = 0.5 * (tCurr + tSegEnd);
+        vec3 approxW = rayO + rayD * tApprox;
+        if (approxW.y <= 158.0 && rnd.x < spawnProb) {
+            vec3 rnd2 = hash33i(cell * 3 + ivec3(17, 53, 97));
+            vec3 dropMid = (vec3(cell) + vec3(0.16 + 0.68 * rnd2.x, 0.24 + 0.52 * rnd2.y, 0.16 + 0.68 * rnd2.z)) * cellSz;
+            dropMid.y -= timeSec * vFall;
+            float sizeS = mix(0.50, 1.90, rnd2.z * rnd2.z) * mix(0.68, 1.32, localRain);
+            float hitAlpha = 0.0;
+            vec3 hitW = approxW;
+
+            if (isSnow) {
+                dropMid.x += sin(timeSec * (1.2 + 0.6 * rnd.y) + rnd.y * 18.0 + dropMid.y * 0.35) * 0.26;
+                dropMid.z += cos(timeSec * (1.0 + 0.5 * rnd.z) + rnd.z * 18.0 - dropMid.y * 0.30) * 0.26;
+                float tHit = clamp(dot(dropMid - sO, sD) / max(dot(sD, sD), 1e-6), tCurr, tSegEnd);
+                vec3 pR = sO + sD * tHit;
+                float d3 = length(pR - dropMid);
+                float rad = (0.011 + 0.015 * rnd.z) * mix(0.75, 1.38, localRain);
+                if (d3 < rad * 1.5 && tHit > 0.45 && tHit < maxT) {
+                    hitW = vec3(pR.x + pR.y * windSlope.x, pR.y, pR.z + pR.y * windSlope.y);
+                    if (isSkyOpenVerticalBricks(hitW)) {
+                        float df = smoothstep(maxT, 2.5, tHit) * smoothstep(0.45, 1.1, tHit);
+                        hitAlpha = smoothstep(rad * 1.5, rad * 0.18, d3) * df * (0.48 + 0.36 * localRain);
+                    }
+                }
+            } else {
+                vec2 tilt = (rnd2.xy - 0.5) * (0.14 + 0.16 * thunderAmt);
+                float halfLen = (0.082 + 0.092 * rnd.z) * clamp(sizeS, 0.55, 1.70);
+                float dXZ2 = dot(sD.xz, sD.xz);
+                float tHit = (dXZ2 > 1e-6) ? clamp(dot(dropMid.xz - sO.xz, sD.xz) / dXZ2, tCurr, tSegEnd) : tApprox;
+                vec3 pR = sO + sD * tHit;
+                float dyS = pR.y - dropMid.y;
+                float rXZ = length(pR.xz - (dropMid.xz + tilt * dyS));
+                float rad = max(0.0028 * sizeS, tHit * 0.00085 * clamp(sizeS, 0.65, 1.50));
+                if (abs(dyS) < halfLen && rXZ < rad * 1.9 && tHit > 0.45 && tHit < maxT) {
+                    hitW = vec3(pR.x + pR.y * windSlope.x, pR.y, pR.z + pR.y * windSlope.y);
+                    if (isSkyOpenVerticalBricks(hitW)) {
+                        float edge = smoothstep(rad * 1.9, rad * 0.15, rXZ);
+                        float tip = smoothstep(halfLen, halfLen * 0.22, abs(dyS));
+                        float df = smoothstep(maxT, 3.0, tHit) * smoothstep(0.45, 1.0, tHit);
+                        hitAlpha = edge * tip * df * clamp(0.16 + 0.24 * localRain * sqrt(sizeS), 0.10, 0.48);
+                    }
+                }
+            }
+            if (hitAlpha > 0.004) {
+                vec3 dropCol = isSnow ? (ubo.skyHorizon.xyz * 1.25 + vec3(0.34, 0.40, 0.50))
+                                      : (ubo.skyHorizon.xyz * 0.94 + vec3(0.08, 0.11, 0.16));
+                if (lightningFlash) dropCol += isSnow ? vec3(0.65, 0.72, 1.35) : vec3(0.82, 0.78, 1.75);
+                accum += trans * dropCol * hitAlpha;
+                trans *= (1.0 - hitAlpha);
+                if (trans < 0.22) break;
+            }
+        }
+        if (tNext >= maxT) break;
+        if (tMaxV.x <= tMaxV.y && tMaxV.x <= tMaxV.z) { tCurr = tMaxV.x; tMaxV.x += tDelta.x; cell.x += stepDir.x; }
+        else if (tMaxV.y <= tMaxV.z)                  { tCurr = tMaxV.y; tMaxV.y += tDelta.y; cell.y += stepDir.y; }
+        else                                          { tCurr = tMaxV.z; tMaxV.z += tDelta.z; cell.z += stepDir.z; }
+    }
+    return vec4(accum, clamp(1.0 - trans, 0.0, 0.85));
+}
+
+// 3D Froxel 视锥介质双线性+深度插值采样
+vec4 sampleFroxelMedium(vec2 uv, float hitT, bool isUnderwater) {
+    uint nx = ubo.froxelAndPatch.x;
+    uint ny = ubo.froxelAndPatch.y;
+    uint nz = ubo.froxelAndPatch.z;
+    float maxDist = isUnderwater ? 42.0 : 88.0;
+    float zNorm = sqrt(clamp((hitT - 0.6) / max(maxDist, 1.0), 0.0, 1.0));
+    float zf = zNorm * float(nz - 1u);
+    int z0 = clamp(int(floor(zf)), 0, int(nz) - 1);
+    int z1 = min(z0 + 1, int(nz) - 1);
+    float tz = fract(zf);
+
+    vec2 xyf = uv * vec2(float(nx), float(ny)) - 0.5;
+    ivec2 p0 = clamp(ivec2(floor(xyf)), ivec2(0), ivec2(int(nx) - 1, int(ny) - 1));
+    ivec2 p1 = min(p0 + ivec2(1), ivec2(int(nx) - 1, int(ny) - 1));
+    vec2 f = clamp(xyf - vec2(p0), vec2(0.0), vec2(1.0));
+
+    vec4 s0 = mix(mix(imageLoad(uFroxelGrid, ivec3(p0.x, p0.y, z0)), imageLoad(uFroxelGrid, ivec3(p1.x, p0.y, z0)), f.x),
+                  mix(imageLoad(uFroxelGrid, ivec3(p0.x, p1.y, z0)), imageLoad(uFroxelGrid, ivec3(p1.x, p1.y, z0)), f.x), f.y);
+    if (z0 == z1 || tz < 0.015) return s0;
+    vec4 s1 = mix(mix(imageLoad(uFroxelGrid, ivec3(p0.x, p0.y, z1)), imageLoad(uFroxelGrid, ivec3(p1.x, p0.y, z1)), f.x),
+                  mix(imageLoad(uFroxelGrid, ivec3(p0.x, p1.y, z1)), imageLoad(uFroxelGrid, ivec3(p1.x, p1.y, z1)), f.x), f.y);
+    return mix(s0, s1, tz);
+}
+
+void main() {
+    uvec2 pix = gl_GlobalInvocationID.xy;
+    uvec2 dims = ubo.dimsAndFrame.xy;
+    if (pix.x >= dims.x || pix.y >= dims.y) return;
+
+    ivec2 ip = ivec2(pix);
+    float hitT = imageLoad(uPrimaryHitA, ip).w;
+    if (hitT < 2.5 && ((imageLoad(uPrimaryHitB, ip).w & 4u) != 0u)) return;
+    if ((ubo.solverParams.w & 4u) != 0u) return;
+    vec3 hdr = imageLoad(uHdrColor, ip).rgb;
+
+    FeatureFlags feat = decodeFeatures();
+    vec2 uv = (vec2(pix) + 0.5) / vec2(dims);
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec3 rayD = normalize(
+        ubo.camRight.xyz * (ndc.x * ubo.camRight.w * ubo.camPosAndTanHalfFov.w) +
+        ubo.camUp.xyz * (ndc.y * ubo.camPosAndTanHalfFov.w) +
+        ubo.camForward.xyz);
+
+    float rainAmt = float((ubo.counts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+    float thunderAmt = float((ubo.counts.w >> 16u) & 0xFFu) * (1.0 / 255.0);
+    bool isUnderwater = ((ubo.counts.w & 2u) != 0u);
+    bool isOtherDim = ((ubo.counts.w & 8u) != 0u);
+    bool isEndDim = ((ubo.counts.w & 128u) != 0u);
+    bool isSnow = ((ubo.counts.w & 32u) != 0u);
+    bool isLightning = ((ubo.counts.w & 64u) != 0u);
+    bool noSkyFill = ((ubo.solverParams.w & 4u) != 0u);
+
+    // 1. 远景物理大气空气透视（仅用于正常世界，不影响离线闭合验证盒）
+    if (!noSkyFill && hitT > 0.0 && hitT < 1e5 && !isUnderwater) {
+        float fogStart = isOtherDim ? (isEndDim ? 56.0 : 12.0) : mix(56.0, 16.0, rainAmt);
+        float fogRate  = isOtherDim ? (isEndDim ? 0.0040 : 0.0150) : mix(0.0038, 0.0125, rainAmt);
+        float fogMax   = isOtherDim ? (isEndDim ? 0.65 : 0.88) : mix(0.60, 0.84, rainAmt);
+        float fogF = clamp(1.0 - exp(-max(hitT - fogStart, 0.0) * fogRate), 0.0, fogMax);
+        vec3 sunD = normalize(ubo.sunDirAndRadius.xyz);
+        float mie = isOtherDim ? 0.0 : (pow(max(dot(rayD, sunD), 0.0), 6.0) * (1.0 - rainAmt * 0.85));
+        vec3 fogCol = ubo.skyHorizon.xyz * (isOtherDim ? 0.88 : 0.72) + ubo.sunRadiance.xyz * (0.025 * mie);
+        hdr = mix(hdr, fogCol, fogF);
+    }
+
+    // 2. 统一三维 Froxel 介质散射叠加（丁达尔光柱 + 局部灯火体积雾气）
+    if (!noSkyFill && (feat.godRays || rainAmt > 0.10 || isOtherDim || isUnderwater)) {
+        float sampleT = (hitT >= 1e5) ? (isUnderwater ? 42.0 : 88.0) : hitT;
+        vec4 frox = sampleFroxelMedium(uv, sampleT, isUnderwater);
+        hdr = hdr * mix(1.0, frox.a, isUnderwater ? 0.5 : 0.25) + frox.rgb;
+    }
+
+    // 3. 原生 1080p 锐利 3D 世界空间雨滴/飘雪 + 雷暴空气紫电米氏散射
+    if (!noSkyFill && feat.weatherFx && rainAmt > 0.04 && !isUnderwater && !isOtherDim) {
+        vec4 precip = traceWorldSpacePrecipNative(
+            ubo.camPosAndTanHalfFov.xyz, rayD, min(hitT, 64.0),
+            ubo.sunRadiance.w, rainAmt, thunderAmt, isSnow, isLightning);
+        hdr = hdr * (1.0 - precip.a) + precip.rgb;
+
+        if (ubo.lightningPosAndPower.w > 0.01 && rainAmt > 0.12) {
+            vec3 toBolt = (ubo.lightningPosAndPower.xyz + vec3(0.0, 42.0, 0.0)) - ubo.camPosAndTanHalfFov.xyz;
+            float dB = length(toBolt);
+            if (dB > 4.0 && dB < hitT + 12.0) {
+                float cosA = max(dot(rayD, toBolt / dB), 0.0);
+                hdr += vec3(0.36, 0.26, 0.82) * (pow(cosA, 2.8) * rainAmt * 0.22 * exp(-dB * 0.0045) * ubo.lightningPosAndPower.w);
+            }
+        }
+    }
+
+    if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
+    imageStore(uHdrColor, ip, vec4(max(hdr, vec3(0.0)), 1.0));
+}

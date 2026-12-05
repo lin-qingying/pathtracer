@@ -1,0 +1,17 @@
+.gradle/
+build/
+out/
+classes/
+run/
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+*.log
+hs_err_*.log
+replay_*.log
+*.hprof
+*.jfr
+.DS_Store

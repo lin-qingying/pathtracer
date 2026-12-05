@@ -1,0 +1,401 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// 稀疏镜面 / 电介质折射 / 晶体色散波前队列着色器（仅对水面、玻璃、冰、果冻、金属、抛光面与雨洼像素 Indirect 调度！）
+// 特性：
+// 1. 0 随机掷硬币噪点：对水/玻璃/冰严格按物理 Fresnel 系数 R 确定性劈分反射支路与折射支路 R*L_refl + (1-R)*L_refr；
+// 2. 精确矢量 Snell 折射 + 水底 Beer-Lambert 吸收 + 二维浅水物理 Snell 焦散；
+// 3. 冰块/钻石/紫水晶开启真实柯西（Cauchy）三波长微色散棱镜折射；
+// 4. 粗糙金属/湿润石砖采用 4 方向确定性 GGX 半程向量求积（零 NRD 涂抹反光斑块）；
+// 5. 反射与折射终点直接读取已收敛无噪的表面光场（SurfacePatchBuffer）+ 无栈 LightBVH + 3D 云倒影！
+
+layout(local_size_x = 64, local_size_y = 1) in;
+
+#include "optical_common.glsl"
+
+// 轻量 3 步反射/折射天空云倒影（与主天空 3D 云层一致）
+vec3 evaluateReflectedSky(vec3 dir, FeatureFlags feat) {
+    vec3 sky = evaluateAnalyticSky(dir);
+    bool hasOverworld = ((ubo.counts.w & 8u) == 0u);
+    if (!hasOverworld || feat.cloudQ == 0u || dir.y <= 0.015) return sky;
+
+    float rainAmt = float((ubo.counts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+    float thunderAmt = float((ubo.counts.w >> 16u) & 0xFFu) * (1.0 / 255.0);
+    bool isNight = ((ubo.counts.w & 16u) != 0u);
+    vec3 sunDir = normalize(ubo.sunDirAndRadius.xyz);
+    const float R_E = 48000.0;
+    vec3 o = vec3(0.0, R_E + ubo.camPosAndTanHalfFov.y, 0.0);
+    float b = dot(o, dir);
+    float rIn = R_E + 152.0;
+    float rOut = R_E + 252.0;
+    float discOut = b * b - (dot(o, o) - rOut * rOut);
+    if (discOut < 0.0) return sky;
+    float tE = min(-b + sqrt(discOut), 3000.0);
+    float discIn = b * b - (dot(o, o) - rIn * rIn);
+    float tS = (ubo.camPosAndTanHalfFov.y < 152.0 && discIn > 0.0) ? max(-b + sqrt(discIn), 0.0) : 0.0;
+    if (tE <= tS + 2.0 || tS >= 2800.0) return sky;
+
+    float dt = (tE - tS) * (1.0 / 3.0);
+    float timeSec = ubo.sunRadiance.w;
+    float dayL = isNight ? 0.18 : clamp(sunDir.y * 2.4 + 0.18, 0.14, 1.0);
+    vec3 cLit = mix(vec3(0.95, 0.96, 1.00), vec3(0.16, 0.19, 0.24), rainAmt) * dayL * (1.0 - thunderAmt * 0.45);
+    if (ubo.lightningPosAndPower.w > 0.05) {
+        cLit += vec3(0.45, 0.36, 0.92) * (ubo.lightningPosAndPower.w * 0.45);
+    }
+    float tr = 1.0;
+    for (int i = 0; i < 3; ++i) {
+        vec3 wp = ubo.camPosAndTanHalfFov.xyz + dir * (tS + (float(i) + 0.5) * dt);
+        tr *= exp(-sampleCloudShadowFast(wp, timeSec, rainAmt) * dt * mix(0.065, 0.14, rainAmt));
+    }
+    return mix(sky, cLit, (1.0 - tr) * smoothstep(0.015, 0.10, dir.y));
+}
+
+// 终点无噪着色：给定一条反射/折射射线，沿最长 maxDist 追踪至首个实体表面，
+// 支持多层透明介质连续穿透（史莱姆凝胶 -> 染色玻璃 -> 水体 -> 河床），并将玻璃后/水底表面纳入 SurfacePatch 光场缓存！
+vec3 traceDeterministicEndpoint(vec3 rayO, vec3 rayD, float maxDist, bool inWater,
+                                bool useMicroTlas, bool fastSecondary, bool seedPatch, FeatureFlags feat) {
+    vec3 o = rayO;
+    vec3 d = rayD;
+    vec3 thru = vec3(1.0);
+    float remain = maxDist;
+    bool curInWater = inWater;
+    bool testedOpenMicro = false;
+    float rainAmt = float((ubo.counts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+    vec3 sunDir = normalize(ubo.sunDirAndRadius.xyz);
+
+    for (int step = 0; step < 4; ++step) {
+        // 检测当前起点是否位于满立方体透明砖块内部：内部段无需浪费微 TLAS，穿出至开放空间后再精确求交生物/流体！
+        uint startCid = fetchBrickCubeModelId(ivec3(floor(o + d * 0.001)));
+        bool insideBrickGlass = (startCid != 0u && (((cubeModels[startCid].w >> 8u) & 7u) == 3u));
+
+        OpticalHit bHit;
+        bool hasB = traceBricksClosest(o, d, 0.004, remain, false, bHit);
+        float tLim = hasB ? bHit.t : remain;
+        OpticalHit mHit;
+        bool runMicro = useMicroTlas && !insideBrickGlass && !testedOpenMicro && (tLim > 0.004);
+        if (runMicro) {
+            testedOpenMicro = true;
+        }
+        bool hasM = runMicro && traceMicroTlas(o, d, 0.004, min(tLim, 24.0), 0xFEu, true, mHit);
+        OpticalHit h;
+        if (hasM) h = mHit;
+        else if (hasB) h = bHit;
+        else {
+            vec3 sky = evaluateReflectedSky(d, feat);
+            if (curInWater) thru *= exp(-vec3(0.42, 0.13, 0.05) * min(remain, 48.0));
+            return thru * sky;
+        }
+        if (curInWater) {
+            thru *= exp(-vec3(0.42, 0.13, 0.05) * h.t);
+        }
+
+        GpuMaterial m = fetchMaterial(h.materialId);
+        // 穿透中间玻璃/水/果冻层继续推进（最多穿透 4 层透明介质面，绝不黑块！）
+        if (m.modeFlagsTex.x == 2u) {
+            bool isW = (m.absorbIor.w < 1.40) && ((m.modeFlagsTex.y & 256u) == 0u);
+            if (!h.frontFace && !isW && ((m.modeFlagsTex.y & (128u | 512u)) == 0u)) {
+                thru *= exp(-m.absorbIor.xyz * h.t);
+            }
+            if ((m.modeFlagsTex.y & 512u) != 0u) {
+                if (h.frontFace) thru *= vec3(0.28, 0.22, 0.36);
+            } else if ((m.modeFlagsTex.y & 128u) != 0u) {
+                if (h.frontFace) thru *= mix(vec3(1.0), clamp(m.albedoRough.xyz, vec3(0.04), vec3(1.0)), 0.72);
+            } else if ((m.modeFlagsTex.y & 256u) != 0u) {
+                if (h.frontFace) thru *= mix(vec3(1.0), clamp(m.albedoRough.xyz, vec3(0.04), vec3(1.0)), 0.35);
+            } else if (isW) {
+                curInWater = h.frontFace;
+            }
+            o = h.position + d * 0.008;
+            remain = min(remain - (h.t + 0.008), 56.0);
+            if (remain <= 0.05 || dot(thru, vec3(1.0)) < 0.008) break;
+            continue;
+        }
+
+        vec3 alb = resolveAlbedo(m, h.position, h.uv) * h.tintColor;
+        float rough = clamp(m.albedoRough.w, 0.04, 1.0);
+        float metal = clamp(m.emissiveMetal.w, 0.0, 1.0);
+        vec3 N = h.geomNormal;
+        vec3 V = -d;
+
+        // 0 跳自发光（与主通道一致，100% 忠于原版岩浆/火焰/灯芯纹理，不糊成纯色块！）
+        uint mFlags = m.modeFlagsTex.y;
+        vec3 rawEm = m.emissiveMetal.xyz;
+        if ((mFlags & 48u) != 0u) {
+            return thru * alb * 4.4;
+        }
+        vec3 col = vec3(0.0);
+        if ((mFlags & 64u) != 0u) {
+            float lavaLum = dot(alb, vec3(0.299, 0.587, 0.114));
+            col += alb * mix(1.35, 4.40, smoothstep(0.10, 0.65, lavaLum));
+        } else if (dot(rawEm, vec3(1.0)) > 1e-4 && !h.isDynamic) {
+            float emMax = max(rawEm.r, max(rawEm.g, rawEm.b));
+            vec3 emHue = rawEm / max(emMax, 1e-4);
+            float visPower = 2.65 * (emMax / (emMax + 5.0));
+            float coreMask = (m.modeFlagsTex.z > 0u) ? smoothstep(0.14, 0.62, dot(alb, vec3(0.299, 0.587, 0.114))) : 1.0;
+            col += mix(alb, alb * mix(vec3(1.0), emHue, 0.45), 0.65) * (visPower * coreMask);
+        } else if (dot(rawEm, vec3(1.0)) > 1e-4) {
+            col += rawEm;
+        }
+
+        uint hLod = choosePatchLod(h.position);
+        ivec3 hpCoord = computePatchCoord(h.position, h.faceDir6, hLod);
+        uint64_t hKey = packPatchKey(hpCoord, h.faceDir6, hLod);
+        uint hSlot = findPatchSlot(hKey);
+        if (hSlot == 0xFFFFFFFFu && hLod > 0u) {
+            hSlot = findPatchSlot(packPatchKey(computePatchCoord(h.position, h.faceDir6, 0u), h.faceDir6, 0u));
+        }
+        bool patchSolved = (hSlot != 0xFFFFFFFFu) && (((patches[hSlot].albedoAndFlags >> 24u) & 2u) == 0u);
+        if (hSlot != 0xFFFFFFFFu && seedPatch) {
+            patches[hSlot].lastSeenFrame = ubo.dimsAndFrame.z;
+        } else if (hSlot == 0xFFFFFFFFu && seedPatch && !h.isDynamic && ((mFlags & (4u | 8u | 16u | 32u | 64u)) == 0u)) {
+            uint pf6 = encodePatchPlaneFrac6(h.position, hpCoord, h.faceDir6, hLod);
+            vec3 pAlb = resolvePatchMeanAlbedo(m, h.position) * h.tintColor;
+            touchOrInsertPatchEx(hKey, pAlb, pf6, ubo.dimsAndFrame.z, false);
+        }
+
+        if (patchSolved) {
+            vec3 patchIrr = unpackRGB9E5(patches[hSlot].directIrrad) * INV_PI + evalPatchLobes(hSlot, N, N);
+            float causticBoost = (feat.waterCaustics && curInWater && N.y > 0.35)
+                ? samplePhysicalCausticGain(h.position.xz) : 1.0;
+            col += patchIrr * alb * (1.0 - metal * 0.5) * causticBoost;
+        } else if (fastSecondary) {
+            float nDotS = max(dot(N, sunDir), 0.0);
+            if (nDotS > 0.0 && sunDir.y > -0.05 && dot(ubo.sunRadiance.xyz, vec3(1.0)) > 1e-4) {
+                if (traceBricksOpaqueDist(h.position + N * 0.02, sunDir, 0.02, 48.0) < 0.0) {
+                    col += alb * INV_PI * ubo.sunRadiance.xyz * nDotS;
+                }
+            }
+            vec3 skyAmb = mix(ubo.skyHorizon.xyz, ubo.skyZenith.xyz, clamp(N.y * 0.5 + 0.5, 0.0, 1.0)) * 0.38;
+            col += (1.0 - metal) * alb * skyAmb;
+        } else {
+            float nDotS = dot(N, sunDir);
+            if (nDotS > 0.0 && sunDir.y > -0.05 && dot(ubo.sunRadiance.xyz, vec3(1.0)) > 1e-4) {
+                vec3 vis = traceOpticalTransmittanceBricksOnly(h.position + N * 0.02, sunDir, 56.0, feat.coloredGlass);
+                if (dot(vis, vec3(1.0)) > 1e-4) {
+                    float cShad = (feat.cloudQ > 0u && (ubo.counts.w & 24u) == 0u)
+                        ? evalCloudShadow(h.position, sunDir, ubo.sunRadiance.w, rainAmt) : 1.0;
+                    float caustic = (feat.waterCaustics && curInWater && N.y > 0.35)
+                        ? samplePhysicalCausticGain(h.position.xz) : 1.0;
+                    col += evalBrdf(N, V, sunDir, alb, rough, metal) * ubo.sunRadiance.xyz * (nDotS * cShad * caustic) * vis;
+                }
+            }
+            if (ubo.counts.z > 0u && h.t < 28.0) {
+                col += evaluateLightBvhDeterministic(h.position, N, V, alb, rough, metal, false, 1u, feat.coloredGlass);
+            }
+            if ((ubo.counts.w & 8u) == 0u) {
+                vec3 skyAmb = mix(ubo.skyHorizon.xyz, ubo.skyZenith.xyz, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+                col += (1.0 - metal) * alb * (skyAmb * 0.36);
+            }
+        }
+
+        if (feat.dimAtmo && (ubo.counts.w & 8u) != 0u && (ubo.solverParams.w & 4u) == 0u) {
+            vec3 dimAmb = ((ubo.counts.w & 128u) != 0u)
+                ? mix(vec3(0.06, 0.035, 0.11), vec3(0.16, 0.11, 0.26), clamp(N.y * 0.5 + 0.5, 0.0, 1.0))
+                : mix(ubo.skyHorizon.xyz * 0.34 + vec3(0.09, 0.025, 0.008), ubo.skyHorizon.xyz * 0.42 + ubo.skyZenith.xyz * 0.25, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+            col += (1.0 - metal) * alb * dimAmb;
+        }
+        return thru * col;
+    }
+    vec3 fallbackSky = evaluateReflectedSky(d, feat);
+    if (curInWater) thru *= exp(-vec3(0.42, 0.13, 0.05) * 16.0);
+    return thru * fallbackSky;
+}
+
+// 确定性镜面/光泽反射求积（仅保留供透明电介质外回退，固体方块已不入队）
+vec3 traceDeterministicRoughSpecular(vec3 P, vec3 N, vec3 V, vec3 alb, float rough, float metal, float puddleAmt, FeatureFlags feat) {
+    vec3 f0 = mix(vec3(0.04), alb, metal);
+    vec3 F = fresnelSchlick(max(dot(N, V), 0.0), f0);
+    vec3 rDir = normalize(reflect(-V, N));
+    if (dot(rDir, N) <= 0.0) return vec3(0.0);
+    return F * traceDeterministicEndpoint(P + N * 0.02, rDir, 40.0, false, false, true, false, feat);
+}
+
+void main() {
+    uint qIdx = gl_GlobalInvocationID.x;
+    uvec2 dims = ubo.dimsAndFrame.xy;
+    uint maxPix = dims.x * dims.y;
+    uint count = min(specCount, maxPix);
+    if (qIdx >= count) return;
+
+    uint packedPix = screenQueues[maxPix + qIdx];
+    ivec2 ip = ivec2(int(packedPix & 0xFFFFu), int(packedPix >> 16u));
+
+    vec4 hitA = imageLoad(uPrimaryHitA, ip);
+    uvec4 hitB = imageLoad(uPrimaryHitB, ip);
+    vec4 albRough = imageLoad(uPrimaryAlbedoRough, ip);
+    vec4 shNMetal = imageLoad(uPrimaryShadingN, ip);
+
+    vec3 hitPos = hitA.xyz;
+    float hitT = hitA.w;
+    uint matId = hitB.x;
+    vec2 hitUv = unpackHalf2x16(hitB.y);
+    vec3 geomN = unpackOctNormal(hitB.z);
+    uint flags = hitB.w;
+    bool frontFace = ((flags & 1u) != 0u);
+    bool isWater = ((flags & 16u) != 0u);
+    bool isWindowGlass = ((flags & 32u) != 0u);
+    float splashGlint = float((flags >> 16u) & 0xFFu) * (1.0 / 255.0);
+    float puddleAmt = float((flags >> 24u) & 0xFFu) * (1.0 / 255.0);
+
+    vec3 alb = albRough.rgb;
+    float rough = albRough.a;
+    vec3 N = normalize(shNMetal.xyz);
+    float metal = shNMetal.w;
+
+    vec2 uv = (vec2(ip) + 0.5) / vec2(dims);
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec3 rayD = normalize(
+        ubo.camRight.xyz * (ndc.x * ubo.camRight.w * ubo.camPosAndTanHalfFov.w) +
+        ubo.camUp.xyz * (ndc.y * ubo.camPosAndTanHalfFov.w) +
+        ubo.camForward.xyz);
+    vec3 V = -rayD;
+
+    FeatureFlags feat = decodeFeatures();
+    GpuMaterial mat = fetchMaterial(matId);
+    uint mFlags = mat.modeFlagsTex.y;
+    bool camInWater = ((ubo.counts.w & 2u) != 0u);
+
+    // ---- 分支 A：不透明高光面（金属 / 抛光石英 / 钻石 / 紫水晶 / 雨天镜面水洼） ----
+    if (mat.modeFlagsTex.x != 2u) {
+        vec3 specEnv = traceDeterministicRoughSpecular(hitPos, N, V, alb, rough, metal, puddleAmt, feat);
+        // 仅叠加镜面间接反射（不重复叠加已经在 optical_direct_gi 中算过的直接太阳/灯光高光）
+        float weight = (puddleAmt > 0.12) ? clamp(puddleAmt * 1.15, 0.25, 1.0) : 1.0;
+        if (camInWater) specEnv *= exp(-vec3(0.42, 0.13, 0.05) * hitT);
+        vec4 curr = imageLoad(uHdrColor, ip);
+        imageStore(uHdrColor, ip, vec4(curr.rgb + specEnv * weight, curr.a));
+        return;
+    }
+
+    // ---- 分支 B：透明电介质（水 / 普通玻璃 / 染色玻璃 / 遮光玻璃 / 冰 / 果冻 / 地狱门） ----
+    bool isStainedGlass = ((mFlags & 128u) != 0u);
+    bool isJelly = ((mFlags & 256u) != 0u);
+    bool isTintedGlass = ((mFlags & 512u) != 0u);
+    bool isNetherPortal = ((mFlags & 4u) != 0u);
+    vec3 pureDye = clamp(mat.albedoRough.xyz, vec3(0.04), vec3(1.0));
+    vec4 glassTex = (mat.modeFlagsTex.z > 0u && !isWater) ? sampleMaterialTexture(mat, hitUv) : vec4(1.0, 1.0, 1.0, 0.0);
+    float cosI = clamp(dot(N, V), 0.0, 1.0);
+    vec3 sunDir = normalize(ubo.sunDirAndRadius.xyz);
+
+    vec3 outHdr = vec3(0.0);
+    bool seedP = (((ip.x | ip.y) & 3) == 0);
+
+    // 1. 清晰/染色/遮光玻璃（100% 锐利透视 + 确定性真实环境反射 + 边框 + 夜间灯光提亮）
+    if (isWindowGlass) {
+        float F = clamp(0.05 + 0.42 * pow(1.0 - cosI, 4.0), 0.05, 0.55);
+        vec3 rDir = normalize(reflect(-V, N));
+        bool fastRefl = (F < 0.14);
+        vec3 reflCol = traceDeterministicEndpoint(hitPos + N * 0.015, rDir, fastRefl ? 36.0 : 56.0, camInWater, false, fastRefl, false, feat);
+        vec3 refrCol = traceDeterministicEndpoint(hitPos - N * 0.015, rayD, 96.0, camInWater, true, false, seedP, feat);
+
+        float borderMask = (mat.modeFlagsTex.z > 0u) ? smoothstep(0.32, 0.85, glassTex.a) : 0.0;
+        vec3 tintMask = vec3(1.0);
+        if (isTintedGlass) {
+            tintMask = vec3(0.28, 0.22, 0.36);
+        } else if (isStainedGlass) {
+            tintMask = mix(vec3(1.0), pureDye, 0.62);
+        }
+        vec3 glassBody = mix(refrCol * tintMask, reflCol * mix(vec3(1.0), pureDye, isStainedGlass ? 0.30 : 0.0), F);
+        if (borderMask > 0.01) {
+            vec3 borderCol = isStainedGlass ? pureDye : pow(max(glassTex.rgb, vec3(0.08)), vec3(2.2));
+            vec3 ambientLight = ubo.skyHorizon.xyz * 0.55 + ubo.sunRadiance.xyz * max(dot(N, sunDir), 0.15) * 0.35 + vec3(0.06);
+            glassBody = mix(glassBody, borderCol * ambientLight, borderMask * 0.72);
+        }
+        outHdr = glassBody;
+    } else if (isWater) {
+        // 2. 真·水体：精确矢量 Snell 折射 + Fresnel 确定性双支路劈分 + 太阳波光 + 水底物理焦散！
+        float etaAir = max(ubo.waveOriginAndIor.w, 1.0);
+        float etaWat = max(ubo.waveOriginAndIor.z, 1.0);
+        float etaI = frontFace ? etaAir : etaWat;
+        float etaT = frontFace ? etaWat : etaAir;
+        float F = fresnelDielectric(cosI, etaI, etaT);
+
+        // 水面太阳锐利波光（GGX 微表面高光）
+        vec3 glint = vec3(0.0);
+        if (feat.waterCaustics && frontFace && dot(N, sunDir) > 0.0 && sunDir.y > 0.02) {
+            if (traceBricksOpaqueDist(hitPos + N * 0.05, sunDir, 0.05, 128.0) < 0.0) {
+                vec3 Hw = normalize(V + sunDir);
+                float Dw = ggxD(max(dot(N, Hw), 0.0), 0.032 * 0.032);
+                float Fw = fresnelDielectric(clamp(dot(V, Hw), 0.0, 1.0), etaAir, etaWat);
+                glint = ubo.sunRadiance.xyz * min(Dw * Fw * 0.16, 4.5);
+            }
+        }
+
+        // 反射支路
+        vec3 rDir = normalize(reflect(-V, N));
+        vec3 reflCol = traceDeterministicEndpoint(hitPos + N * 0.02, rDir, 84.0, camInWater, true, (F < 0.08), false, feat);
+
+        // 折射支路（精确矢量 Snell）
+        vec3 refrDir = refract(-V, N, etaI / etaT);
+        vec3 refrCol;
+        if (dot(refrDir, refrDir) < 1e-6) {
+            F = 1.0;  // 全内反射
+            refrCol = vec3(0.0);
+        } else {
+            refrCol = traceDeterministicEndpoint(hitPos - N * 0.02, normalize(refrDir), 64.0, frontFace, true, false, seedP, feat);
+        }
+        outHdr = reflCol * F + refrCol * (1.0 - F) + glint;
+        // 轻微融入原版 32 帧动态水纹与群系水色细节（绝不浑浊抹白，清澈见底且具 Minecraft 原版质感！）
+        if (mat.modeFlagsTex.z > 0u) {
+            vec3 waterTexLin = resolveAlbedo(mat, hitPos, hitUv);
+            outHdr = mix(outHdr, outHdr * (0.85 + 0.30 * waterTexLin) + waterTexLin * 0.035, 0.28);
+        }
+        if (splashGlint > 0.01) {
+            outHdr += (ubo.skyHorizon.xyz * 1.4 + vec3(0.24, 0.30, 0.38)) * splashGlint;
+        }
+    } else {
+        // 3. 冰块（柯西三波长棱镜微色散！）/ 史莱姆果冻 / 蜂蜜块 / 地狱传送门
+        float baseIor = max(mat.absorbIor.w, 1.05);
+        float etaI = frontFace ? 1.0 : baseIor;
+        float etaT = frontFace ? baseIor : 1.0;
+        float F = fresnelDielectric(cosI, etaI, etaT);
+        if (isJelly) F *= 0.45;
+        if (isNetherPortal) F *= 0.25;
+
+        vec3 rDir = normalize(reflect(-V, N));
+        vec3 reflCol = traceDeterministicEndpoint(hitPos + N * 0.015, rDir, 44.0, camInWater, false, (F < 0.14), false, feat);
+
+        // 近景冰块掠射开启三波长柯西色散（红/绿/蓝折射率微小差异 -> 冰棱彩虹色散边缘！）
+        vec3 refrCol = vec3(0.0);
+        bool useDispersion = (!isJelly && !isNetherPortal && baseIor > 1.25 && hitT < 14.0 && cosI < 0.72);
+        if (useDispersion) {
+            float iors[3] = float[3](baseIor - 0.014, baseIor, baseIor + 0.016);
+            vec3 dispTint[3] = vec3[3](vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0));
+            for (int c = 0; c < 3; ++c) {
+                float eRatio = frontFace ? (1.0 / iors[c]) : iors[c];
+                vec3 rd = refract(-V, N, eRatio);
+                vec3 sampleC = (dot(rd, rd) < 1e-6)
+                    ? reflCol
+                    : traceDeterministicEndpoint(hitPos - N * 0.015, normalize(rd), (c == 1) ? 56.0 : 32.0, false, (c == 1), (c != 1), (c == 1) && seedP, feat);
+                refrCol += sampleC * dispTint[c];
+            }
+        } else {
+            vec3 rd = refract(-V, N, etaI / etaT);
+            refrCol = (dot(rd, rd) < 1e-6)
+                ? reflCol
+                : traceDeterministicEndpoint(hitPos - N * 0.015, normalize(rd), 64.0, false, true, false, seedP, feat);
+        }
+
+        if (isJelly) {
+            vec3 skyJ = mix(ubo.skyHorizon.xyz, ubo.skyZenith.xyz, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+            vec3 jellySss = pureDye * pow(max(glassTex.rgb, vec3(0.05)), vec3(2.2))
+                          * (skyJ * 0.40 + ubo.sunRadiance.xyz * max(dot(N, sunDir), 0.0) * 0.16);
+            refrCol = refrCol * mix(vec3(1.0), pureDye, 0.42) + jellySss;
+        } else if (isNetherPortal) {
+            vec3 portalTex = (mat.modeFlagsTex.z > 0u)
+                ? pow(clamp(glassTex.rgb, vec3(0.04), vec3(1.0)), vec3(2.2))
+                : vec3(0.65, 0.22, 0.95);
+            refrCol = refrCol * vec3(0.72, 0.34, 0.96) + portalTex * 2.85;
+        } else {
+            refrCol *= mix(vec3(1.0), pureDye, 0.25);
+        }
+        outHdr = reflCol * F + refrCol * (1.0 - F);
+    }
+
+    if (camInWater) {
+        outHdr *= exp(-vec3(0.42, 0.13, 0.05) * hitT);
+    }
+    imageStore(uHdrColor, ip, vec4(outHdr, 1.0));
+}

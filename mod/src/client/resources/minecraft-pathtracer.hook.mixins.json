@@ -1,0 +1,31 @@
+{
+  "required": true,
+  "package": "com.minecraftpathtracer.client.hook.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "VulkanDeviceCreationProbeMixin",
+    "VulkanDeviceLifetimeProbeMixin",
+    "VulkanSurfaceProbeMixin",
+    "VulkanEncoderProbeMixin",
+    "UiDeviceFrameProbeMixin",
+    "OptionsSubScreenAccessor",
+    "GuiSetScreenMixin",
+    "FullSceneOwnershipMixin",
+    "SectionProductionBlockMixin",
+    "LevelLoadReadyMixin",
+    "ClientLevelDirtyMixin",
+    "FaultBannerHudMixin",
+    "FinalScreenCaptureMixin",
+    "ParticleEngineAccessor",
+    "ParticleGroupAccessor",
+    "ParticleAccessor",
+    "SingleQuadParticleAccessor",
+    "SpriteContentsAccessor",
+    "RenderTypeAccessor",
+    "RenderSetupAccessor",
+    "TextureBindingAccessor"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

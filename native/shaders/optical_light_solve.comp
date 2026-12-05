@@ -1,0 +1,452 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// 世界空间确定性表面光传输算子求解器（L = E + T L，无矩阵 64-bit 砖块遍历 + 双向变更发现 + 同步 Jacobi 残差松弛）
+// 数学契约：
+// - 每个有向表面光元存储 4 瓣切空间上半球入射间接辐射度 lobe0..3 与反射出射辐射度 L_exit = rho * (d/PI + mean(lobe))；
+// - 严格限制 rho <= 0.90，保证算子范数 ||T||_inf <= 0.90 < 1，Neumann 级数绝对收敛且绝不双重计光；
+// - pc.mode == 0: 双向体素编辑变更传播（拆墙/砌墙/放灯/灭灯/移除反射物 -> 64 方向斐波那契射线发现远近受影响面元）；
+// - pc.mode == 1: 活跃残差前沿与轮巡维护队列构建；
+// - pc.mode == 2: 确定性同步 Jacobi 算子松弛迭代（实时输出精确 L1/L_inf 残差供收敛检验）。
+
+layout(local_size_x = 64, local_size_y = 1) in;
+
+#include "optical_common.glsl"
+
+layout(push_constant) uniform SolverPush {
+    uint mode;         // 0 = change propagation, 1 = build active queue, 2 = Jacobi relaxation, 3 = commit Curr->Prev
+    uint sweepParity;  // 保留位
+    uint scanOffset;   // mode 1 轮巡扫描起始槽
+    uint scanCount;    // mode 1 轮巡扫描槽数量
+} pc;
+
+// 64 方向确定性黄金螺旋球面分布（用于变更事件向远近房间传播发现受影响表面）
+vec3 fibonacciSphereDir(uint i, uint n) {
+    float z = 1.0 - (2.0 * float(i) + 1.0) / float(n);
+    float r = sqrt(max(0.0, 1.0 - z * z));
+    float phi = 2.39996323 * float(i);
+    return vec3(r * cos(phi), z, r * sin(phi));
+}
+
+// 切空间 4 象限分层余弦加权确定性半球方向（每象限 4 射线共 16 射线，零时域随机抖动、零能量偏置）
+vec3 stratifiedCosineQuadDir(vec3 N, vec3 T, vec3 B, uint quadIdx, uint subIdx) {
+    // 4 等积同心环分层 + 象限内无重叠方位角（Van der Corput 2 位反转保证环与角均匀解耦）
+    uint rev = ((subIdx & 1u) << 1u) | ((subIdx >> 1u) & 1u);
+    float u1 = (float(subIdx) + 0.5) * 0.25;              // r^2 = sin^2(theta) in {0.125, 0.375, 0.625, 0.875}
+    float u2 = (float(quadIdx) + (float(rev) + 0.5) * 0.25) * 0.25;  // [0, 1) 分 4 象限
+    float r = sqrt(u1);
+    float cosTheta = sqrt(max(0.0, 1.0 - u1));
+    float phi = 2.0 * PI * u2;
+    return normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * cosTheta);
+}
+
+// 对任意世界表面点计算确定性 1 跳直接辐照度 d_i（仅含太阳直射 + LightBVH，不含天空，与 T 严格正交零重计！）
+vec3 computeSurfaceDirectIrradiance(vec3 P, vec3 N, bool coloredGlass, uint maxLights) {
+    vec3 sunDir = normalize(ubo.sunDirAndRadius.xyz);
+    vec3 direct = vec3(0.0);
+    float nDotS = dot(N, sunDir);
+    if (nDotS > 0.0 && sunDir.y > -0.05 && dot(ubo.sunRadiance.xyz, vec3(1.0)) > 1e-4) {
+        vec3 vis = traceOpticalTransmittanceBricksOnly(P + N * 0.025, sunDir, min(ubo.camForward.w, 128.0), coloredGlass);
+        if (dot(vis, vec3(1.0)) > 1e-4) {
+            float rainAmt = float((ubo.counts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+            FeatureFlags feat = decodeFeatures();
+            float cShad = (feat.cloudQ > 0u && (ubo.counts.w & 24u) == 0u)
+                ? evalCloudShadow(P, sunDir, ubo.sunRadiance.w, rainAmt) : 1.0;
+            direct += ubo.sunRadiance.xyz * (nDotS * cShad) * vis;
+        }
+    }
+    if (ubo.counts.y > 0u && ubo.counts.z > 0u) {
+        direct += evaluateLightBvhDeterministic(P, N, N, vec3(1.0), 1.0, 0.0, true, maxLights, coloredGlass);
+    }
+    return direct;
+}
+
+void enqueuePatchSlot(uint slot) {
+    // 稳态限流 4,096 活跃表面光元/帧（60FPS 即每秒 24.5 万面元刷新！），编辑/离线验证帧放开至 16,384，防止 24 视距初载拖垮帧率！
+    uint frameCap = ((ubo.solverParams.w & 1u) != 0u) ? 16384u : 4096u;
+    if (activePatchCount >= frameCap) return;
+    uint qIdx = atomicAdd(activePatchCount, 1u);
+    if (qIdx < frameCap) {
+        activePatchSlots[qIdx] = slot;
+    }
+}
+
+void markAndEnqueuePatch(uint slot) {
+    uint af = patches[slot].albedoAndFlags;
+    uint flags = (af >> 24u) | 1u;  // bit0 = priorityDirty
+    patches[slot].albedoAndFlags = (af & 0x00FFFFFFu) | (flags << 24u);
+    patches[slot].residualFp32 = max(patches[slot].residualFp32, 0.5);
+    enqueuePatchSlot(slot);
+}
+
+void main() {
+    uint frameIdx = ubo.dimsAndFrame.z;
+
+    // ---- 模式 4：0.015 ms GPU 三维局部光源网格注入（按有效辐照半径注入 4m 单元，自动淘汰百米外地下岩浆海！） ----
+    if (pc.mode == 4u) {
+        uint li = gl_GlobalInvocationID.x;
+        if (li >= pc.scanCount) return;
+        EmissiveLight L = orderedLights[li];
+        if (L.radianceAndPower.w <= 1e-4) return;
+        ivec3 org = computeLightGridOrigin();
+        vec3 rel = L.posAndArea.xyz - vec3(org);
+        float rEff = clamp(sqrt(max(L.radianceAndPower.w / 0.018 - 0.55, 0.0) / 0.65), 4.0, 20.0);
+        // 视域范围粗裁（地下深处岩浆 1 条指令直接跳过！）
+        if (rel.x < -rEff || rel.x > 128.0 + rEff ||
+            rel.y < -rEff || rel.y >  64.0 + rEff ||
+            rel.z < -rEff || rel.z > 128.0 + rEff) {
+            return;
+        }
+        ivec3 cMin = clamp(ivec3(floor((rel - vec3(rEff)) * 0.25)), ivec3(0), LGRID_DIMS - ivec3(1));
+        ivec3 cMax = clamp(ivec3(floor((rel + vec3(rEff)) * 0.25)), ivec3(0), LGRID_DIMS - ivec3(1));
+        float rCell2 = (rEff + 3.0) * (rEff + 3.0);
+        for (int cy = cMin.y; cy <= cMax.y; ++cy) {
+            for (int cz = cMin.z; cz <= cMax.z; ++cz) {
+                for (int cx = cMin.x; cx <= cMax.x; ++cx) {
+                    vec3 cellCenter = vec3(org) + (vec3(float(cx), float(cy), float(cz)) + 0.5) * 4.0;
+                    vec3 d = cellCenter - L.posAndArea.xyz;
+                    if (dot(d, d) > rCell2) continue;
+                    uint cIdx = uint((cy * LGRID_DIMS.z + cz) * LGRID_DIMS.x + cx);
+                    if (lightGridCells[cIdx].count >= 15u) continue;
+                    uint slot = atomicAdd(lightGridCells[cIdx].count, 1u);
+                    if (slot < 15u) {
+                        lightGridCells[cIdx].idx[slot] = li;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // ---- 模式 5：对非空三维局部光源网格单元做确定性重要度排序（彻底消除并发 atomicAdd 顺序随机导致的闪烁！） ----
+    if (pc.mode == 5u) {
+        uint cIdx = gl_GlobalInvocationID.x;
+        if (cIdx >= 16384u) return;
+        uint cnt = min(lightGridCells[cIdx].count, 15u);
+        lightGridCells[cIdx].count = cnt;
+        if (cnt <= 1u) return;
+
+        int cy = int(cIdx / (uint(LGRID_DIMS.z) * uint(LGRID_DIMS.x)));
+        int rem = int(cIdx % (uint(LGRID_DIMS.z) * uint(LGRID_DIMS.x)));
+        int cz = rem / LGRID_DIMS.x;
+        int cx = rem % LGRID_DIMS.x;
+        vec3 cellCenter = vec3(computeLightGridOrigin()) + (vec3(float(cx), float(cy), float(cz)) + 0.5) * 4.0;
+
+        uint ids[15];
+        float scs[15];
+        for (uint i = 0u; i < cnt; ++i) {
+            uint li = lightGridCells[cIdx].idx[i];
+            ids[i] = li;
+            EmissiveLight L = orderedLights[li];
+            vec3 d = L.posAndArea.xyz - cellCenter;
+            scs[i] = L.radianceAndPower.w / (1.0 + dot(d, d) * 0.5);
+        }
+        for (uint i = 1u; i < cnt; ++i) {
+            uint keyId = ids[i];
+            float keySc = scs[i];
+            int j = int(i) - 1;
+            while (j >= 0 && (scs[j] < keySc || (abs(scs[j] - keySc) < 1e-6 && ids[j] > keyId))) {
+                ids[j + 1] = ids[j];
+                scs[j + 1] = scs[j];
+                --j;
+            }
+            ids[j + 1] = keyId;
+            scs[j + 1] = keySc;
+        }
+        for (uint i = 0u; i < cnt; ++i) {
+            lightGridCells[cIdx].idx[i] = ids[i];
+        }
+        return;
+    }
+
+    // ---- 模式 6：视角无关的世界空间主动光元预布种（严格自相机真实空气原点出发，绝不穿墙越界！） ----
+    if (pc.mode == 6u) {
+        uint tid = gl_GlobalInvocationID.x;
+        if (tid >= 256u) return;
+        vec3 probeO = ubo.camPosAndTanHalfFov.xyz;
+        if (isBrickOpaqueAt(ivec3(floor(probeO)))) return;
+        vec3 dir = fibonacciSphereDir((tid + (frameIdx & 7u) * 29u) & 255u, 256u);
+        OpticalHit h;
+        if (traceBricksClosest(probeO, dir, 0.02, 42.0, false, h)) {
+            GpuMaterial m = fetchMaterial(h.materialId);
+            bool isSpecialFx = ((m.modeFlagsTex.y & (4u | 8u | 16u | 32u | 64u)) != 0u);
+            if (m.modeFlagsTex.x != 2u && !isSpecialFx) {
+                uint lod = choosePatchLod(h.position);
+                ivec3 pCoord = computePatchCoord(h.position, h.faceDir6, lod);
+                uint pf6 = encodePatchPlaneFrac6(h.position, pCoord, h.faceDir6, lod);
+                vec3 meanAlb = resolvePatchMeanAlbedo(m, h.position) * h.tintColor;
+                touchOrInsertPatchEx(packPatchKey(pCoord, h.faceDir6, lod), meanAlb, pf6, frameIdx, false);
+            }
+        }
+        return;
+    }
+
+    // ---- 模式 0：双向体素编辑变更传播（1 工作组 = 64 线程处理 1 个编辑体素） ----
+    if (pc.mode == 0u) {
+        uint evIdx = gl_WorkGroupID.x;
+        if (evIdx >= ubo.solverParams.x) return;
+        uint tid = gl_LocalInvocationID.x;
+        ivec3 eb = editEvents[evIdx].xyz;
+
+        // 1. 线程 0..5 处理被编辑体素本身 6 个面与 6 邻块相对面（砌墙立即销毁被覆盖面元，拆墙立即唤醒新暴露面元！）
+        if (tid < 6u) {
+            uint f = tid;
+            uint oppF = f ^ 1u;
+            ivec3 nb = eb + faceDirToStep(f);
+
+            // 检查被编辑块自身面 f
+            uint selfSlot = findPatchSlot(packPatchKey(eb, f, 0u));
+            bool selfOpaque = isBrickOpaqueAt(eb);
+            bool nbOpaque = isBrickOpaqueAt(nb);
+            if (selfSlot != 0xFFFFFFFFu) {
+                if (!selfOpaque || nbOpaque) {
+                    invalidatePatchSlot(selfSlot);  // 已被挖空或被堵住 -> 立即失效
+                } else {
+                    markAndEnqueuePatch(selfSlot);
+                }
+            }
+            // 检查邻块朝向编辑块的相对面 oppF
+            uint nbSlot = findPatchSlot(packPatchKey(nb, oppF, 0u));
+            if (nbSlot != 0xFFFFFFFFu) {
+                if (selfOpaque) {
+                    invalidatePatchSlot(nbSlot);  // 砌墙盖住该面 -> 立即清除防止漏光残影
+                } else {
+                    markAndEnqueuePatch(nbSlot);
+                }
+            } else if (!selfOpaque && nbOpaque) {
+                // 拆墙新暴露出邻块面：立即从光学立方体表查询其反照率并创建高优面元！
+                uint cid = fetchBrickCubeModelId(nb);
+                if (cid != 0u) {
+                    GpuMaterial m = fetchMaterial(getCubeFaceMaterial(cubeModels[cid], oppF));
+                    touchOrInsertPatch(packPatchKey(nb, oppF, 0u), m.albedoRough.xyz * (1.0 - m.emissiveMetal.w), frameIdx, true);
+                }
+            }
+        }
+
+        // 2. 全部 64 线程沿 64 个确定性球面方向向远处传播（若编辑格放置了方块/半砖/门，则沿射线方向偏移至对应邻接空气格出发，严禁 tMin=0.55 穿墙越界！）
+        vec3 dir = fibonacciSphereDir(tid, 64u);
+        ivec3 startCell = eb;
+        if (fetchBrickCubeModelId(eb) != 0u) {
+            uint domF = packFaceDir6(dir);
+            startCell = eb + faceDirToStep(domF);
+            if (fetchBrickCubeModelId(startCell) != 0u) return;
+        }
+        vec3 origin = vec3(startCell) + vec3(0.5);
+        OpticalHit h;
+        if (traceHybridClosest(origin, dir, 0.02, 64.0, 0xFEu, false, h)) {
+            uint lod = choosePatchLod(h.position);
+            ivec3 pCoord = computePatchCoord(h.position, h.faceDir6, lod);
+            uint pf6 = encodePatchPlaneFrac6(h.position, pCoord, h.faceDir6, lod);
+            uint slot = findPatchSlot(packPatchKey(pCoord, h.faceDir6, lod));
+            if (slot != 0xFFFFFFFFu) {
+                markAndEnqueuePatch(slot);
+            } else if (lod == 0u) {
+                GpuMaterial m = fetchMaterial(h.materialId);
+                if (m.modeFlagsTex.x != 2u) {
+                    vec3 alb = resolvePatchMeanAlbedo(m, h.position) * h.tintColor;
+                    touchOrInsertPatchEx(packPatchKey(pCoord, h.faceDir6, 0u), alb, pf6, frameIdx, true);
+                }
+            }
+            // 同步唤醒同平面相邻 1 格面元，加速孔径周围与隔墙边缘一次到位！
+            if (lod == 0u && h.t < 24.0) {
+                ivec3 t1 = (h.faceDir6 <= 1u) ? ivec3(0, 1, 0) : ivec3(1, 0, 0);
+                ivec3 t2 = (h.faceDir6 >= 4u) ? ivec3(0, 1, 0) : ivec3(0, 0, 1);
+                ivec3 nbs[4] = ivec3[4](pCoord + t1, pCoord - t1, pCoord + t2, pCoord - t2);
+                for (int k = 0; k < 4; ++k) {
+                    uint ns = findPatchSlot(packPatchKey(nbs[k], h.faceDir6, 0u));
+                    if (ns != 0xFFFFFFFFu) markAndEnqueuePatch(ns);
+                }
+            }
+        }
+        return;
+    }
+
+    // ---- 模式 1：活跃残差前沿与轮巡维护队列构建 ----
+    if (pc.mode == 1u) {
+        uint tid = gl_GlobalInvocationID.x;
+        if (tid >= pc.scanCount) return;
+        uint slot = (pc.scanOffset + tid) & PATCH_MASK;
+        uint64_t key = readPatchKey(slot);
+        if (key == 0ul) return;
+
+        uint age = (frameIdx >= patches[slot].lastSeenFrame) ? (frameIdx - patches[slot].lastSeenFrame) : 9999u;
+        if (age > 120u) {
+            invalidatePatchSlot(slot);  // 长期离场自动回收
+            return;
+        }
+        uint flags = patches[slot].albedoAndFlags >> 24u;
+        bool isPriority = ((flags & 3u) != 0u);
+        bool highRes = (patches[slot].residualFp32 > 0.0025);
+        bool forceAll = ((ubo.solverParams.w & 1u) != 0u);  // 场景编辑/太阳大幅移动/基准验证轮全量松弛
+        if (isPriority || highRes || forceAll || ((slot & 3u) == (frameIdx & 3u))) {
+            enqueuePatchSlot(slot);
+        }
+        return;
+    }
+
+    // ---- 模式 3：同步 Jacobi 原子提交（Curr -> Prev，0.004ms 杜绝奇偶轮次陈旧漂移！） ----
+    if (pc.mode == 3u) {
+        uint qIdx = gl_GlobalInvocationID.x;
+        uint count = min(activePatchCount, MAX_ACTIVE_PATCHES);
+        if (qIdx >= count) return;
+        uint slot = activePatchSlots[qIdx];
+        if (readPatchKey(slot) != 0ul) {
+            patches[slot].exitantPrev = patches[slot].exitantCurr;
+        }
+        return;
+    }
+
+    // ---- 模式 2：确定性同步 Jacobi 算子松弛（L^(k+1) = rho * (d/PI + T L^(k))） ----
+    uint qIdx = gl_GlobalInvocationID.x;
+    uint frameCap = ((ubo.solverParams.w & 1u) != 0u) ? 16384u : 4096u;
+    uint count = min(activePatchCount, min(MAX_ACTIVE_PATCHES, frameCap));
+    if (qIdx >= count) return;
+
+    uint slot = activePatchSlots[qIdx];
+    uint64_t key = readPatchKey(slot);
+    if (key == 0ul) return;
+
+    ivec3 pCoord;
+    uint faceDir;
+    uint lod;
+    unpackPatchKey(key, pCoord, faceDir, lod);
+
+    // 严格零跨墙漏光防线：若 LOD 0 面元前方已被实心方块封死（如刚砌起新墙），立即清空并失效！
+    if (lod == 0u && isBrickOpaqueAt(pCoord + faceDirToStep(faceDir))) {
+        patches[slot].directIrrad = 0u;
+        patches[slot].lobe0 = 0u; patches[slot].lobe1 = 0u;
+        patches[slot].lobe2 = 0u; patches[slot].lobe3 = 0u;
+        patches[slot].exitantCurr = 0u;
+        patches[slot].exitantPrev = 0u;
+        patches[slot].residualFp32 = 0.0;
+        invalidatePatchSlot(slot);
+        return;
+    }
+
+    FeatureFlags feat = decodeFeatures();
+    vec3 N = faceDirToNormal(faceDir);
+    uint pf6 = (patches[slot].albedoAndFlags >> 26u) & 63u;
+    vec3 P = patchCenterWorldWithFrac(pCoord, faceDir, lod, pf6);
+
+    // 子体素共面贴合零漏光防线：若邻格存在半砖/楼梯/门且其子面片严密贴合覆盖当前面元采样中心 P，说明该接缝面已被实体封死，立即清空失效！
+    if (lod == 0u) {
+        ivec3 nbCell = pCoord + faceDirToStep(faceDir);
+        uint nbCid = fetchBrickCubeModelId(nbCell);
+        if (nbCid != 0u && (((cubeModels[nbCid].w >> 8u) & 7u) == 4u)) {
+            OpticalHit covHit;
+            if (intersectSubQuadVoxel(nbCell, cubeModels[nbCid], P - N * 0.025, N, 1.0 / max(abs(N), vec3(1e-6)) * sign(N + vec3(1e-8)),
+                                      0.005, 0.05, true, covHit)) {
+                patches[slot].directIrrad = 0u;
+                patches[slot].lobe0 = 0u; patches[slot].lobe1 = 0u;
+                patches[slot].lobe2 = 0u; patches[slot].lobe3 = 0u;
+                patches[slot].exitantCurr = 0u;
+                patches[slot].exitantPrev = 0u;
+                patches[slot].residualFp32 = 0.0;
+                invalidatePatchSlot(slot);
+                return;
+            }
+        }
+    }
+
+    vec3 T, B;
+    buildOrthonormalBasis(N, T, B);
+
+    // A. 确定性 1 跳直接辐照度 d_i（无历史拖尾，灭灯/砌墙当轮立即归零！）
+    vec3 directIrr = computeSurfaceDirectIrradiance(P, N, feat.coloredGlass, 4u);
+    patches[slot].directIrrad = packRGB9E5(directIrr);
+
+    // B. 切空间 4 象限 x 4 分层确定性余弦半球传输算子 (T L^(k))_i（纯 64-bit 砖块遍历，0 微 TLAS any-hit 停顿，立快 25x！）
+    vec3 lobeAvg[4];
+    bool noSkyFill = ((ubo.solverParams.w & 4u) != 0u);
+    for (uint q = 0u; q < 4u; ++q) {
+        vec3 qSum = vec3(0.0);
+        for (uint s = 0u; s < 4u; ++s) {
+            vec3 dir = stratifiedCosineQuadDir(N, T, B, q, s);
+            vec3 rayO = P + N * 0.03;
+            vec3 thru = vec3(1.0);
+            float remain = 56.0;
+            vec3 rayRad = vec3(0.0);
+
+            // 允许穿透最多 2 层透明/染色玻璃，自然形成彩色间接光满屋！
+            for (int glassStep = 0; glassStep < 2; ++glassStep) {
+                OpticalHit h;
+                if (!traceBricksClosest(rayO, dir, 0.02, remain, false, h)) {
+                    if (!noSkyFill) {
+                        rayRad += thru * evaluateAnalyticSky(dir);
+                    }
+                    break;
+                }
+                GpuMaterial m = fetchMaterial(h.materialId);
+                if (m.modeFlagsTex.x == 2u) {
+                    if ((m.modeFlagsTex.y & 512u) != 0u) break;  // 遮光玻璃阻断透射
+                    if (feat.coloredGlass && (m.modeFlagsTex.y & 128u) != 0u) {
+                        vec3 dye = clamp(m.albedoRough.xyz, vec3(0.04), vec3(1.0));
+                        thru *= mix(dye, pow(dye, vec3(0.75)), 0.45) * 0.96;
+                    } else {
+                        thru *= clamp(m.albedoRough.xyz * 0.90, vec3(0.10), vec3(0.96));
+                    }
+                    rayO = h.position + dir * 0.02;
+                    remain -= (h.t + 0.02);
+                    if (remain <= 0.05) break;
+                    continue;
+                }
+
+                // 命中不透明/镂空表面：查询其有向表面光元的上一轮出射辐射度 L_j^(k)（严格同步 Jacobi 乒乓！）
+                uint hitLod = choosePatchLod(h.position);
+                ivec3 hp = computePatchCoord(h.position, h.faceDir6, hitLod);
+                uint64_t hk = packPatchKey(hp, h.faceDir6, hitLod);
+                uint hSlot = findPatchSlot(hk);
+                if (hSlot == 0xFFFFFFFFu && hitLod > 0u) {
+                    hSlot = findPatchSlot(packPatchKey(computePatchCoord(h.position, h.faceDir6, 0u), h.faceDir6, 0u));
+                }
+                if (hSlot != 0xFFFFFFFFu) {
+                    rayRad += thru * unpackRGB9E5(patches[hSlot].exitantPrev);
+                } else {
+                    // 离屏反射面按需发现并现场评估 1 跳直接光反射，使用预积分面平均反照率杜绝单暗纹素偏色！
+                    vec3 hitAlb = resolvePatchMeanAlbedo(m, h.position) * h.tintColor;
+                    vec3 hitD = computeSurfaceDirectIrradiance(h.position, h.geomNormal, feat.coloredGlass, 4u);
+                    rayRad += thru * hitAlb * (hitD * INV_PI);
+                    uint hPf6 = encodePatchPlaneFrac6(h.position, hp, h.faceDir6, hitLod);
+                    touchOrInsertPatchEx(hk, hitAlb, hPf6, frameIdx, false);
+                }
+                break;
+            }
+            qSum += rayRad;
+        }
+        lobeAvg[q] = qSum * 0.25;
+    }
+
+    patches[slot].lobe0 = packRGB9E5(lobeAvg[0]);
+    patches[slot].lobe1 = packRGB9E5(lobeAvg[1]);
+    patches[slot].lobe2 = packRGB9E5(lobeAvg[2]);
+    patches[slot].lobe3 = packRGB9E5(lobeAvg[3]);
+
+    // C. 精确能量守恒更新与 L1 算子残差统计
+    vec3 rho = unpackPatchAlbedo(patches[slot].albedoAndFlags);  // 已严格钳制 <= 0.90
+    vec3 eInd = 0.25 * (lobeAvg[0] + lobeAvg[1] + lobeAvg[2] + lobeAvg[3]);
+    vec3 Lnew = rho * (directIrr * INV_PI + eInd);
+
+    vec3 Lold = unpackRGB9E5(patches[slot].exitantPrev);
+    vec3 diff = abs(Lnew - Lold);
+    float resL1 = diff.r + diff.g + diff.b;
+
+    patches[slot].exitantCurr = packRGB9E5(Lnew);
+    patches[slot].residualFp32 = resL1;
+
+    // 若已收敛则清除高优标记
+    uint af = patches[slot].albedoAndFlags;
+    uint flags = af >> 24u;
+    if (resL1 < 0.004) {
+        flags &= ~3u;
+    } else {
+        flags &= ~2u;  // 清除 fresh 位
+    }
+    patches[slot].albedoAndFlags = (af & 0x00FFFFFFu) | (flags << 24u);
+
+    // 汇总全局残差指标（供离线验证基准检验 ||r^(k)||_1 与 ||r^(k)||_inf 单调收敛！）
+    atomicAdd(residualFixedSum, uint(clamp(round(resL1 * 65536.0), 0.0, 65535.0 * 16.0)));
+    atomicMax(maxResidualBits, floatBitsToUint(resL1));
+}

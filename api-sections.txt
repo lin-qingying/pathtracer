@@ -1,0 +1,29 @@
+Compiled from "SectionRenderDispatcher.java"
+public class net.minecraft.client.renderer.chunk.SectionRenderDispatcher$RenderSection implements net.minecraft.client.RotatingSectionStorage$Value {
+  public final int index;
+  public final java.util.concurrent.atomic.AtomicReference<net.minecraft.client.renderer.chunk.SectionMesh> sectionMesh;
+  static final boolean $assertionsDisabled;
+  final net.minecraft.client.renderer.chunk.SectionRenderDispatcher this$0;
+  public net.minecraft.client.renderer.chunk.SectionRenderDispatcher$RenderSection(net.minecraft.client.renderer.chunk.SectionRenderDispatcher, int, long);
+  public float getVisibility(long, long);
+  public net.minecraft.world.phys.AABB getBoundingBox();
+  public void setSectionNode(long);
+  public net.minecraft.client.renderer.chunk.SectionMesh getSectionMesh();
+  public void reset();
+  public net.minecraft.core.BlockPos getRenderOrigin();
+  public long getSectionNode();
+  public long getNeighborSectionNode(net.minecraft.core.Direction);
+  public void resortTransparency();
+  public boolean hasTranslucentGeometry();
+  public boolean transparencyResortingScheduled();
+  public void compileAsync(net.minecraft.client.renderer.chunk.RenderSectionRegion);
+  public void compileSync(net.minecraft.client.renderer.chunk.RenderSectionRegion);
+  public void updateUploadTime();
+  static {};
+}
+Compiled from "ChunkSectionsToRender.java"
+public abstract class net.minecraft.client.renderer.chunk.ChunkSectionsToRender {
+  protected abstract void render(net.minecraft.client.renderer.chunk.ChunkSectionLayer, com.mojang.renderpearl.api.commands.RenderPass, com.mojang.renderpearl.api.buffers.GpuBuffer, com.mojang.renderpearl.api.pipeline.IndexType, com.mojang.renderpearl.api.pipeline.RenderPipeline, com.mojang.renderpearl.api.pipeline.RenderPipeline);
+  public void renderGroup(net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup, com.mojang.renderpearl.api.commands.RenderPass, com.mojang.renderpearl.api.textures.GpuSampler, com.mojang.renderpearl.api.textures.GpuTextureView, boolean);
+  public void renderOit(com.mojang.renderpearl.api.textures.GpuSampler, net.minecraft.client.renderer.oit.OitStage, net.minecraft.client.renderer.oit.OitRenderPassProvider$Parameters, com.mojang.renderpearl.api.textures.GpuTextureView, com.mojang.renderpearl.api.textures.GpuTextureView);
+}

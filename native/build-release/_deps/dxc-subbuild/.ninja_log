@@ -1,0 +1,21 @@
+# ninja log v6
+4	166	8179307905883200	dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-mkdir	9e87f2d6e72b66f8
+168	102656	8179308930844307	D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-download	1deab7aa92040f0b
+4	166	8179307905883200	D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-mkdir	9e87f2d6e72b66f8
+102656	102809	8179308932370583	dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-update	8bcad3799a113b68
+102809	102961	8179308933890573	D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-patch	528ac6eef3ba1b5e
+168	102656	8179308930844307	dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-download	1deab7aa92040f0b
+102656	102809	8179308932370583	D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-update	8bcad3799a113b68
+102809	102961	8179308933890573	dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-patch	528ac6eef3ba1b5e
+102961	103113	8179308935411595	dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-configure	91ae80433ccfdba9
+102961	103113	8179308935411595	D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-configure	91ae80433ccfdba9
+103113	103280	8179308936950492	dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-build	41b6701efe70f8b6
+103431	103588	8179308940161195	dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-test	c3b8a26a68b6fe5c
+103113	103280	8179308936950492	D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-build	41b6701efe70f8b6
+103280	103431	8179308938592730	dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-install	a621cd4557e73aef
+103280	103431	8179308938592730	D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-install	a621cd4557e73aef
+103431	103588	8179308940161195	D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-test	c3b8a26a68b6fe5c
+103588	103818	8179308942464118	CMakeFiles/dxc-populate-complete	83bc08a38943de40
+103588	103818	8179308942464118	D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/CMakeFiles/dxc-populate-complete	83bc08a38943de40
+103588	103818	8179308942464118	dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-done	83bc08a38943de40
+103588	103818	8179308942464118	D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-done	83bc08a38943de40

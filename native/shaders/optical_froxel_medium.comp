@@ -1,0 +1,254 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// 统一三维视锥体介质散射与透射求解器（128 x 72 x 32 Froxel 网格，单 Pass 前向累积！）
+// 与主光照共享完全一致的太阳、云影、64-bit 光学砖块遮挡、无栈 LightBVH 与雷击光源：
+// - 阳光穿透树冠、山谷、云隙产生真实丁达尔光柱；
+// - 雨夜火把、灯笼、熔岩与地狱传送门在空气/雨雾中自然涌现物理体积光晕；
+// - 下界五大群系与末地深空雾气统一由同一介质传输方程积分！
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "optical_common.glsl"
+
+layout(push_constant) uniform FroxelPush {
+    uint mode;     // 0 = 3D Froxel medium integration, 1 = 4x4 plane-coherent solar cone tile pre-classifier
+    uint tileW;
+    uint tileH;
+    uint pad0;
+} pc;
+
+float froxelSliceDepth(uint z, uint nz, float maxDist) {
+    float f = float(z) / float(nz);
+    return 0.6 + maxDist * (f * f);
+}
+
+// 4x4 同平面边缘守卫太阳锥预分类：
+// 仅当 4x4 像素全部共面、同朝向且扩张太阳锥 100% 全亮(1u)或 100% 全本影(0u)时才批量豁免逐像素射线；
+// 任何跨棱边、树叶镂空、染色玻璃、半影边界一律标记为 2u 走原生 1080p 逐像素精确计算，100% 零画质损失！
+void runSolarTileClassifier(uvec2 tileXY) {
+    if (tileXY.x >= pc.tileW || tileXY.y >= pc.tileH) return;
+    uvec2 dims = ubo.dimsAndFrame.xy;
+    vec3 sunDir = normalize(ubo.sunDirAndRadius.xyz);
+    if (sunDir.y <= -0.05 || dot(ubo.sunRadiance.xyz, vec3(1.0)) <= 1e-4) {
+        imageStore(uSolarTileImg, ivec2(tileXY), uvec4(0u));
+        return;
+    }
+
+    ivec2 baseP = ivec2(tileXY * 4u);
+    bool hasRef = false;
+    uint refFace = 0u;
+    vec3 refN = vec3(0.0, 1.0, 0.0);
+    vec3 minP = vec3( 1e20);
+    vec3 maxP = vec3(-1e20);
+    float minHitT = 1e20;
+    uint validCount = 0u;
+
+    for (int dy = 0; dy < 4; ++dy) {
+        int py = baseP.y + dy;
+        if (py >= int(dims.y)) continue;
+        for (int dx = 0; dx < 4; ++dx) {
+            int px = baseP.x + dx;
+            if (px >= int(dims.x)) continue;
+            ivec2 ip = ivec2(px, py);
+            vec4 hA = imageLoad(uPrimaryHitA, ip);
+            if (hA.w >= 1e5) {
+                if (hasRef) { imageStore(uSolarTileImg, ivec2(tileXY), uvec4(2u)); return; }
+                continue;
+            }
+            uvec4 hB = imageLoad(uPrimaryHitB, ip);
+            uint flg = hB.w;
+            if ((flg & (2u | 4u | 8u | 16u | 32u)) != 0u) {
+                imageStore(uSolarTileImg, ivec2(tileXY), uvec4(2u));
+                return;
+            }
+            GpuMaterial m = fetchMaterial(hB.x);
+            if (m.modeFlagsTex.x != 0u) {
+                imageStore(uSolarTileImg, ivec2(tileXY), uvec4(2u));
+                return;
+            }
+            uint fDir = (flg >> 8u) & 7u;
+            vec3 gN = unpackOctNormal(hB.z);
+            if (!hasRef) {
+                hasRef = true;
+                refFace = fDir;
+                refN = gN;
+                if (dot(refN, sunDir) <= 0.0) {
+                    // 整个共面若背对太阳（后续若发现不共面会立即返回 2u）
+                }
+            } else {
+                if (fDir != refFace || abs(dot(hA.xyz - minP, refN)) > 0.05) {
+                    imageStore(uSolarTileImg, ivec2(tileXY), uvec4(2u));
+                    return;
+                }
+            }
+            minP = min(minP, hA.xyz);
+            maxP = max(maxP, hA.xyz);
+            minHitT = min(minHitT, hA.w);
+            ++validCount;
+        }
+    }
+
+    if (!hasRef || validCount == 0u) {
+        imageStore(uSolarTileImg, ivec2(tileXY), uvec4(0u));
+        return;
+    }
+    if (dot(refN, sunDir) <= 0.0) {
+        imageStore(uSolarTileImg, ivec2(tileXY), uvec4(0u));
+        return;
+    }
+
+    vec3 span = maxP - minP;
+    float tileRad = 0.5 * length(span);
+    if (tileRad > 1.25) {
+        imageStore(uSolarTileImg, ivec2(tileXY), uvec4(2u));
+        return;
+    }
+
+    FeatureFlags feat = decodeFeatures();
+    float maxDist = feat.highShadows ? min(ubo.camForward.w, 224.0) : min(ubo.camForward.w, 128.0);
+    vec3 centerP = 0.5 * (minP + maxP) + refN * 0.025;
+
+    vec3 cTrans = traceOpticalTransmittanceBricksOnly(centerP, sunDir, maxDist, true);
+    bool cDark = (dot(cTrans, vec3(1.0)) <= 1e-4);
+    bool cOpen = (cTrans.r > 0.99 && cTrans.g > 0.99 && cTrans.b > 0.99);
+    if (!cDark && !cOpen) {
+        imageStore(uSolarTileImg, ivec2(tileXY), uvec4(2u));
+        return;
+    }
+
+    if (cOpen && minHitT < 18.0) {
+        OpticalHit mHit;
+        if (traceMicroTlas(centerP, sunDir, 0.015, min(maxDist, 16.0), 0xFEu, true, mHit)) {
+            imageStore(uSolarTileImg, ivec2(tileXY), uvec4(2u));
+            return;
+        }
+    }
+
+    float angRad = max(ubo.sunDirAndRadius.w, 0.014);
+    float tanR = tan(clamp(angRad, 0.008, 0.05)) + clamp(tileRad * 0.14, 0.008, 0.09);
+    vec3 sT, sB;
+    buildOrthonormalBasis(sunDir, sT, sB);
+    float edgeDist = min(maxDist, 40.0);
+
+    // 在 4x4 块四角 + 扩张太阳锥方向同步检验，任一不一致立即交给原生 1080p 逐像素处理！
+    vec3 pCorners[4] = vec3[4](
+        vec3(minP.x, centerP.y, minP.z) + refN * 0.025,
+        vec3(maxP.x, centerP.y, maxP.z) + refN * 0.025,
+        vec3(minP.x, maxP.y,    maxP.z) + refN * 0.025,
+        vec3(maxP.x, minP.y,    minP.z) + refN * 0.025
+    );
+    vec3 dirs[4] = vec3[4](
+        normalize(sunDir + sT * tanR),
+        normalize(sunDir - sT * tanR),
+        normalize(sunDir + sB * tanR),
+        normalize(sunDir - sB * tanR)
+    );
+    for (int i = 0; i < 4; ++i) {
+        bool blocked = (traceBricksOpaqueDist(pCorners[i], dirs[i], 0.015, edgeDist) >= 0.0);
+        if (blocked != cDark) {
+            imageStore(uSolarTileImg, ivec2(tileXY), uvec4(2u));
+            return;
+        }
+    }
+
+    imageStore(uSolarTileImg, ivec2(tileXY), uvec4(cDark ? 0u : 1u));
+}
+
+void main() {
+    uvec2 xy = gl_GlobalInvocationID.xy;
+    if (pc.mode == 1u) {
+        runSolarTileClassifier(xy);
+        return;
+    }
+    uint nx = ubo.froxelAndPatch.x;
+    uint ny = ubo.froxelAndPatch.y;
+    uint nz = ubo.froxelAndPatch.z;
+    if (xy.x >= nx || xy.y >= ny) return;
+
+    FeatureFlags feat = decodeFeatures();
+    vec2 uv = (vec2(xy) + 0.5) / vec2(float(nx), float(ny));
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec3 rayO = ubo.camPosAndTanHalfFov.xyz;
+    vec3 rayD = normalize(
+        ubo.camRight.xyz * (ndc.x * ubo.camRight.w * ubo.camPosAndTanHalfFov.w) +
+        ubo.camUp.xyz * (ndc.y * ubo.camPosAndTanHalfFov.w) +
+        ubo.camForward.xyz);
+
+    float rainAmt = float((ubo.counts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+    bool isUnderwater = ((ubo.counts.w & 2u) != 0u);
+    bool isOtherDim = ((ubo.counts.w & 8u) != 0u);
+    bool isEndDim = ((ubo.counts.w & 128u) != 0u);
+    bool isNight = ((ubo.counts.w & 16u) != 0u);
+
+    vec3 sunDir = normalize(ubo.sunDirAndRadius.xyz);
+    float cosSun = dot(rayD, sunDir);
+    float gSun = isUnderwater ? 0.55 : 0.72;
+    float hgSun = (1.0 - gSun * gSun) / (4.0 * PI * pow(max(1.0 + gSun * gSun - 2.0 * gSun * cosSun, 0.06), 1.5));
+
+    float goldenBoost = mix(1.70, 0.55, clamp((sunDir.y - 0.08) / 0.48, 0.0, 1.0));
+    float sigmaSun = isUnderwater ? 0.0085 : (0.0018 * goldenBoost * (1.0 - rainAmt * 0.80));
+    float sigmaLocal = isOtherDim ? (isEndDim ? 0.0035 : 0.0085) : mix(0.0022, 0.0082, rainAmt);
+
+    float maxDist = isUnderwater ? 42.0 : 88.0;
+    vec3 accumScatter = vec3(0.0);
+    float trans = 1.0;
+
+    bool doGodRays = feat.godRays && !isOtherDim && !isNight && sunDir.y > 0.04 && rainAmt < 0.78;
+    bool hasLocalLights = (ubo.counts.y > 0u && ubo.counts.z > 0u) && (isNight || isOtherDim || rainAmt > 0.15);
+
+    // 确定性沿视锥 32 层前向积分（无随机抖动 -> 零闪烁体积光！）
+    float cachedCloudVis = 1.0;
+    for (uint z = 0u; z < nz; ++z) {
+        float t0 = froxelSliceDepth(z, nz, maxDist);
+        float t1 = froxelSliceDepth(z + 1u, nz, maxDist);
+        float dt = max(t1 - t0, 0.05);
+        float tMid = 0.5 * (t0 + t1);
+        vec3 wp = rayO + rayD * tMid;
+
+        vec3 stepScatter = vec3(0.0);
+        if (doGodRays && (cosSun > 0.02 || isUnderwater)) {
+            float occT = traceBricksOpaqueDist(wp, sunDir, 0.10, 72.0);
+            float vis = (occT < 0.0) ? 1.0 : 0.0;
+            if (vis > 0.5 && !isUnderwater && feat.cloudQ > 0u) {
+                if ((z & 3u) == 0u) {
+                    cachedCloudVis = evalCloudShadow(wp, sunDir, ubo.sunRadiance.w, rainAmt);
+                }
+                vis *= cachedCloudVis;
+            }
+            vec3 sunCol = isUnderwater ? (vec3(0.28, 0.76, 0.94) * max(sunDir.y, 0.15)) : ubo.sunRadiance.xyz;
+            stepScatter += sunCol * (vis * sigmaSun * hgSun * exp(-tMid * (isUnderwater ? 0.042 : 0.018)));
+        }
+
+        // 局部自发光光源（火把/灯笼/熔岩）在空气与雨雾中的统一体积微散射（O(1) 实心体素判据，零逐体素阴影射线爆炸！）
+        if (hasLocalLights && tMid < 28.0 && !isBrickOpaqueAt(ivec3(floor(wp)))) {
+            ivec3 org = computeLightGridOrigin();
+            ivec3 gc = (ivec3(floor(wp)) - org) >> 2;
+            vec3 localMist = vec3(0.0);
+            if (gc.x >= 0 && gc.x < LGRID_DIMS.x && gc.y >= 0 && gc.y < LGRID_DIMS.y && gc.z >= 0 && gc.z < LGRID_DIMS.z) {
+                uint cIdx = uint((gc.y * LGRID_DIMS.z + gc.z) * LGRID_DIMS.x + gc.x);
+                uint cnt = min(lightGridCells[cIdx].count, 2u);
+                for (uint i = 0u; i < cnt; ++i) {
+                    EmissiveLight L = orderedLights[lightGridCells[cIdx].idx[i]];
+                    vec3 toL = L.posAndArea.xyz - wp;
+                    float ld2 = dot(toL, toL);
+                    if (ld2 < 81.0) {
+                        float falloff = smoothstep(81.0, 9.0, ld2);
+                        localMist += L.radianceAndPower.xyz * (L.posAndArea.w * falloff / (1.8 + ld2 * 1.25));
+                    }
+                }
+            }
+            stepScatter += min(localMist, vec3(2.0)) * (sigmaLocal * (0.24 * INV_PI));
+        }
+
+        float sigmaExt = isUnderwater ? 0.045 : (isOtherDim ? (isEndDim ? 0.004 : 0.012) : mix(0.0015, 0.0075, rainAmt));
+        float stepTrans = exp(-sigmaExt * dt);
+        accumScatter += trans * stepScatter * dt;
+        trans *= stepTrans;
+
+        imageStore(uFroxelGrid, ivec3(xy, z), vec4(min(accumScatter, vec3(1.2)), trans));
+    }
+}

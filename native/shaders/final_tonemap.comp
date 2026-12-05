@@ -1,0 +1,79 @@
+#version 460
+
+// 最终后处理着色器：将官方 FSR 2 重建后的全分辨率线性 HDR 图像叠加 4 级（1/2 + 1/4 + 1/8 + 1/16）可分离高斯多尺度光学辉光金字塔，
+// 经 ACES Filmic 色调映射与 sRGB 编码直接写入跨设备共享输出槽（rgba8），零马赛克、零光圈、零假光柱！
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly  image2D uFsrHdrInput;
+layout(set = 0, binding = 1, rgba8)   uniform writeonly image2D uSharedOutput;
+layout(set = 0, binding = 2, rgba16f) uniform readonly  image2D uBloomHalf;
+layout(set = 0, binding = 3, rgba16f) uniform readonly  image2D uBloomQuarter;
+layout(set = 0, binding = 4, rgba16f) uniform readonly  image2D uBloomEighth;
+layout(set = 0, binding = 5, rgba16f) uniform readonly  image2D uBloomSixteenth;
+
+layout(push_constant) uniform ToneMapParams {
+    uint width;
+    uint height;
+    float exposure;
+    float gammaInv;
+    float bloomScale;
+} pc;
+
+vec3 acesFilmic(vec3 x) {
+    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+    vec3 mapped = clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+    float luma = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
+    float satBoost = mix(1.12, 1.00, smoothstep(0.55, 0.95, luma));
+    return clamp(mix(vec3(luma), mapped, satBoost), 0.0, 1.0);
+}
+
+#define DEFINE_BILINEAR_SAMPLER(fnName, imgVar) \
+vec3 fnName(vec2 uv) { \
+    ivec2 sz = imageSize(imgVar); \
+    vec2 f = uv * vec2(sz) - 0.5; \
+    ivec2 p0 = ivec2(floor(f)); \
+    vec2 frac = clamp(f - vec2(p0), vec2(0.0), vec2(1.0)); \
+    ivec2 maxP = sz - ivec2(1); \
+    vec3 c00 = max(imageLoad(imgVar, clamp(p0 + ivec2(0, 0), ivec2(0), maxP)).rgb, vec3(0.0)); \
+    vec3 c10 = max(imageLoad(imgVar, clamp(p0 + ivec2(1, 0), ivec2(0), maxP)).rgb, vec3(0.0)); \
+    vec3 c01 = max(imageLoad(imgVar, clamp(p0 + ivec2(0, 1), ivec2(0), maxP)).rgb, vec3(0.0)); \
+    vec3 c11 = max(imageLoad(imgVar, clamp(p0 + ivec2(1, 1), ivec2(0), maxP)).rgb, vec3(0.0)); \
+    return mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y); \
+}
+
+DEFINE_BILINEAR_SAMPLER(sampleHalf,      uBloomHalf)
+DEFINE_BILINEAR_SAMPLER(sampleQuarter,   uBloomQuarter)
+DEFINE_BILINEAR_SAMPLER(sampleEighth,    uBloomEighth)
+DEFINE_BILINEAR_SAMPLER(sampleSixteenth, uBloomSixteenth)
+
+void main() {
+    uvec2 pix = gl_GlobalInvocationID.xy;
+    if (pix.x >= pc.width || pix.y >= pc.height) return;
+
+    ivec2 ip = ivec2(pix);
+    vec2 uv = (vec2(pix) + 0.5) / vec2(float(pc.width), float(pc.height));
+    vec3 hdr = imageLoad(uFsrHdrInput, ip).rgb;
+    if (any(isnan(hdr)) || any(isinf(hdr))) hdr = vec3(0.0);
+
+    vec3 bloom = vec3(0.0);
+    if (pc.bloomScale > 0.005) {
+        vec3 b2 = sampleQuarter(uv);
+        vec3 b3 = sampleEighth(uv);
+        vec3 b4 = sampleSixteenth(uv);
+
+        // 3 级高效可分离高斯光学辉光（强度受视频设置页实时控制，0% 时零采样开销！）
+        float wideScale = smoothstep(420.0, 1080.0, float(pc.height));
+        vec3 t2 = (b2.b > b2.r * 1.08) ? vec3(0.88, 0.72, 1.38) : vec3(1.0);
+        vec3 t3 = (b3.b > b3.r * 1.08) ? vec3(0.72, 0.48, 1.46) : vec3(1.0);
+        vec3 t4 = (b4.b > b4.r * 1.08) ? vec3(0.58, 0.36, 1.38) : vec3(1.0);
+
+        bloom = ((b2 * t2) * 0.36
+               + (b3 * t3) * (0.12 + 0.14 * wideScale)
+               + (b4 * t4) * (0.04 + 0.16 * wideScale)) * pc.bloomScale;
+    }
+    hdr = max((hdr + bloom) * max(pc.exposure, 0.01), vec3(0.0));
+
+    vec3 mapped = acesFilmic(hdr);
+    vec3 srgb = pow(clamp(mapped, 0.0, 1.0), vec3(pc.gammaInv));
+    imageStore(uSharedOutput, ip, vec4(srgb, 1.0));
+}

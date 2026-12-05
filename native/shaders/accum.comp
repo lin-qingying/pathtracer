@@ -1,0 +1,89 @@
+#version 460
+
+// Temporal accumulation with camera reprojection (M3).
+// Inputs come from the Renderer's color + G-buffer images (same device).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba8) readonly uniform image2D uCur;
+layout(set = 0, binding = 1, rgba16f) readonly uniform image2D uGbufCur;
+layout(set = 0, binding = 2, rgba16f) readonly uniform image2D uGbufPrev;
+layout(set = 0, binding = 3, rgba16f) readonly uniform image2D uHist;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D uOut;
+
+layout(set = 0, binding = 5) uniform Repro {
+    vec4 curPos;    // xyz + tanHalf (cur)
+    vec4 curBX;
+    vec4 curBY;
+    vec4 curBZ;
+    vec4 prevPos;   // xyz + tanHalf (prev)
+    vec4 prevBX;
+    vec4 prevBY;
+    vec4 prevBZ;
+    vec4 cfg;       // xy = size, z = alpha, w = aspect
+};
+
+vec3 curRayDir(ivec2 pix) {
+    vec2 ndc = (vec2(pix) + 0.5) / cfg.xy * 2.0 - 1.0;
+    return normalize(
+        curBX.xyz * (ndc.x * cfg.w * curPos.w) +
+        curBY.xyz * (ndc.y * curPos.w) +
+        curBZ.xyz);
+}
+
+// Reproject a world point into the previous camera; returns pixel coords or
+// (-1) when behind the camera / outside the frustum.
+vec2 reproject(vec3 pWorld) {
+    vec3 p = pWorld - prevPos.xyz;
+    float zc = dot(p, prevBZ.xyz);
+    if (zc <= 0.05) return vec2(-1.0);
+    float ndcX = dot(p, prevBX.xyz) / (zc * cfg.w * prevBZ.w);
+    float ndcY = dot(p, prevBY.xyz) / (zc * prevBZ.w);
+    vec2 uv = (vec2(ndcX, ndcY) * 0.5 + 0.5) * cfg.xy;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= cfg.x || uv.y >= cfg.y) return vec2(-1.0);
+    return uv;
+}
+
+void main() {
+    ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(cfg.xy);
+    if (pix.x >= size.x || pix.y >= size.y) return;
+
+    vec4 g = imageLoad(uGbufCur, pix);
+    vec3 cur = imageLoad(uCur, pix).rgb;
+
+    ivec2 hp = ivec2(-1);
+    bool valid = false;
+
+    if (g.a < 0.0) {
+        // Sky: directions reproject directly (infinite distance).
+        vec3 d = curRayDir(pix);
+        float zc = dot(d, prevBZ.xyz);
+        if (zc > 0.05) {
+            float ndcX = dot(d, prevBX.xyz) / (zc * cfg.w * prevBZ.w);
+            float ndcY = dot(d, prevBY.xyz) / (zc * prevBZ.w);
+            vec2 uv = (vec2(ndcX, ndcY) * 0.5 + 0.5) * cfg.xy;
+            hp = ivec2(floor(uv));
+            if (all(greaterThanEqual(hp, ivec2(0))) && hp.x < size.x && hp.y < size.y) {
+                valid = imageLoad(uGbufPrev, hp).a < 0.0;
+            }
+        }
+    } else {
+        vec3 wp = curPos.xyz + curRayDir(pix) * g.a;
+        vec2 uv = reproject(wp);
+        hp = ivec2(floor(uv));
+        if (uv.x >= 0.0) {
+            vec4 gp = imageLoad(uGbufPrev, hp);
+            // Compare like with like: gp.a is the ray t of the previous frame,
+            // so use the distance from the previous camera to wp.
+            float tp = length(wp - prevPos.xyz);
+            float dz = abs(gp.a - tp);
+            valid = gp.a > 0.0 && dz < 0.08 * max(gp.a, 0.1) &&
+                    dot(gp.xyz, g.xyz) > 0.85;
+        }
+    }
+
+    float alpha = valid ? cfg.z : 1.0;
+    vec3 acc = valid ? mix(imageLoad(uHist, hp).rgb, cur, vec3(alpha)) : cur;
+    imageStore(uOut, pix, vec4(acc, 1.0));
+}

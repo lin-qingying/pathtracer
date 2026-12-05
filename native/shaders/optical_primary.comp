@@ -1,0 +1,232 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// 原生 100% 全分辨率主可见性与材质 V-Buffer 着色器（无相机抖动、零模糊、极简寄存器占用）
+// 职责：
+// 1. 1:1 原生分辨率执行“64-bit 稀疏光学砖块解析求交 + 微 TLAS 混合求交”；
+// 2. 精确计算 16x16 纹理反照率、微浮雕法线、二维浅水 PDE 物理波纹法线与雨天镜面积水；
+// 3. 将屏幕可见不透明表面注册/刷新至有向表面光元表（SurfacePatchBuffer）；
+// 4. 将镜面/水/玻璃/冰/晶体/雨洼像素压入紧凑波前队列（ScreenQueueBuffer.specQueue）。
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "optical_common.glsl"
+
+layout(push_constant) uniform PrimaryPush {
+    uint waveParity;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+// 雨滴同心扩散微涟漪（叠加于二维浅水 PDE 宏观物理波纹上增添近景晶莹溅水微高光）
+vec3 evalRainRipplesMicro(vec2 xz, float timeSec, float densityScale) {
+    vec2 p = xz * densityScale;
+    vec2 cellBase = floor(p - 0.5);
+    vec2 grad = vec2(0.0);
+    float splash = 0.0;
+    for (int j = 0; j <= 1; ++j) {
+        for (int i = 0; i <= 1; ++i) {
+            vec2 cell = cellBase + vec2(float(i), float(j));
+            float h1 = hash21(cell);
+            float h3 = hash21(cell + vec2(73.1, 59.9));
+            float speed = 0.90 + 0.55 * h3;
+            float tCycle = timeSec * speed + h1 * 12.0;
+            float cycleId = floor(tCycle);
+            float phase = fract(tCycle);
+            vec2 dropCenter = cell + vec2(0.15 + 0.70 * hash21(cell + cycleId * 13.7),
+                                          0.15 + 0.70 * hash21(cell + cycleId * 29.3 + 7.1));
+            vec2 diff = p - dropCenter;
+            float dist = length(diff);
+            float ringR = phase * 0.68;
+            float fade = (1.0 - phase) * (1.0 - phase) * smoothstep(0.0, 0.04, phase);
+            float env = exp(-abs(dist - ringR) * 16.0) * fade;
+            if (env > 0.002) {
+                float waveSlope = cos((dist - ringR) * 42.0) * env;
+                grad += (diff / max(dist, 0.005)) * (waveSlope * 0.34);
+            }
+            splash += smoothstep(0.08, 0.0, dist) * smoothstep(0.14, 0.0, phase) * 0.85;
+        }
+    }
+    return vec3(grad, clamp(splash, 0.0, 1.0));
+}
+
+// 16x16 原版像素艺术微浮雕法线合成
+vec3 computeMicroReliefNormal(GpuMaterial mat, vec3 geomN, vec2 tileUv, float dist) {
+    uint texId = mat.modeFlagsTex.z;
+    if (texId == 0u || mat.modeFlagsTex.x != 0u || dist > 14.0) return geomN;
+    uint rectCount = max(uint(textureRects.length()), 1u);
+    vec4 rect = textureRects[min(texId, rectCount - 1u)];
+    if (rect.z > 0.025) return geomN;
+    vec2 localUv = clamp(fract(tileUv), vec2(0.004), vec2(0.996));
+    float stepUv = 1.0 / 16.0;
+    vec2 uvU = vec2(clamp(localUv.x + stepUv, 0.004, 0.996), localUv.y);
+    vec2 uvV = vec2(localUv.x, clamp(localUv.y + stepUv, 0.004, 0.996));
+    const vec3 lumaW = vec3(0.299, 0.587, 0.114);
+    float h0 = dot(textureLod(uTextureAtlas, rect.xy + localUv * rect.zw, 0.0).rgb, lumaW);
+    float hU = dot(textureLod(uTextureAtlas, rect.xy + uvU * rect.zw, 0.0).rgb, lumaW);
+    float hV = dot(textureLod(uTextureAtlas, rect.xy + uvV * rect.zw, 0.0).rgb, lumaW);
+    vec3 T, B;
+    buildOrthonormalBasis(geomN, T, B);
+    float fade = clamp(1.0 - dist / 14.0, 0.0, 1.0);
+    vec3 bumped = normalize(geomN + (T * (h0 - hU) + B * (h0 - hV)) * (0.36 * fade));
+    return (dot(bumped, geomN) > 0.35) ? bumped : geomN;
+}
+
+void main() {
+    uvec2 pix = gl_GlobalInvocationID.xy;
+    uvec2 dims = ubo.dimsAndFrame.xy;
+    if (pix.x >= dims.x || pix.y >= dims.y) return;
+
+    ivec2 ip = ivec2(pix);
+    vec2 uv = (vec2(pix) + 0.5) / vec2(dims);
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec3 rayO = ubo.camPosAndTanHalfFov.xyz;
+    vec3 rayD = normalize(
+        ubo.camRight.xyz * (ndc.x * ubo.camRight.w * ubo.camPosAndTanHalfFov.w) +
+        ubo.camUp.xyz * (ndc.y * ubo.camPosAndTanHalfFov.w) +
+        ubo.camForward.xyz);
+
+    OpticalHit h;
+    if (!traceHybridClosest(rayO, rayD, 0.001, ubo.camForward.w, 0xFFu, false, h)) {
+        imageStore(uPrimaryHitA, ip, vec4(rayD, 1e6));
+        imageStore(uPrimaryHitB, ip, uvec4(0u));
+        imageStore(uPrimaryAlbedoRough, ip, vec4(1.0));
+        imageStore(uPrimaryShadingN, ip, vec4(0.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    FeatureFlags feat = decodeFeatures();
+    GpuMaterial mat = fetchMaterial(h.materialId);
+    vec3 alb = resolveAlbedo(mat, h.position, h.uv) * h.tintColor;
+    float rough = clamp(mat.albedoRough.w, 0.02, 1.0);
+    float metal = clamp(mat.emissiveMetal.w, 0.0, 1.0);
+    vec3 N = h.geomNormal;
+
+    bool isWater = (mat.modeFlagsTex.x == 2u && mat.absorbIor.w < 1.40);
+    bool isJelly = ((mat.modeFlagsTex.y & 256u) != 0u);
+    bool isNetherPortal = ((mat.modeFlagsTex.y & 4u) != 0u);
+    bool isWindowGlass = (mat.modeFlagsTex.x == 2u && !isWater && !isJelly && !isNetherPortal);
+
+    float rainAmt = float((ubo.counts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+    bool isSnowBiome = ((ubo.counts.w & 32u) != 0u);
+    float timeSec = ubo.sunRadiance.w;
+    float splashGlint = 0.0;
+    float puddleAmt = 0.0;
+
+    if (isWater) {
+        // 将真实命中水面 Y 坐标反馈写入二维浅水波动场，自动驱动实心岸边反射与水深探测！
+        vec2 wg = (h.position.xz - ubo.waveOriginAndIor.xy) / WAVE_CELL_M;
+        ivec2 iwg = ivec2(floor(wg));
+        if (iwg.x >= 0 && iwg.x < int(WAVE_GRID_N) && iwg.y >= 0 && iwg.y < int(WAVE_GRID_N)) {
+            waterLevelY[uint(iwg.y) * WAVE_GRID_N + uint(iwg.x)] = h.position.y;
+        }
+        if (feat.waterCaustics) {
+            if (abs(N.y) > 0.5) {
+                vec2 pdeGrad = sampleWaveGradient(h.position.xz, pc.waveParity);
+                float slopeMag = length(N.xz);
+                vec2 flowDir = (slopeMag > 0.025) ? (N.xz / slopeMag) : vec2(0.0);
+                float flowAmt = smoothstep(0.025, 0.22, slopeMag);
+                vec2 pFlow = h.position.xz - flowDir * (timeSec * 3.2 * flowAmt);
+                float microW1 = cos(pFlow.x * 3.1 + timeSec * 1.9 + sin(pFlow.y * 2.3 - timeSec * 1.2)) * 0.038;
+                float microW2 = sin(pFlow.y * 3.5 - timeSec * 2.2 + cos(pFlow.x * 2.6 + timeSec * 1.4)) * 0.038;
+                vec2 dh = -pdeGrad * 1.45 + vec2(microW1, microW2);
+                if (feat.weatherFx && rainAmt > 0.04 && !isSnowBiome && h.t < 28.0) {
+                    vec3 rip = evalRainRipplesMicro(h.position.xz, timeSec, 1.25);
+                    dh += rip.xy * rainAmt * 1.05;
+                    splashGlint = rip.z * rainAmt;
+                }
+                vec3 nw = normalize(vec3(N.x + dh.x, N.y, N.z + dh.y));
+                if (dot(nw, -rayD) > 0.05) N = nw;
+            } else {
+                float lat = (abs(N.x) > 0.5) ? h.position.z : h.position.x;
+                float fy = h.position.y * 4.5 + timeSec * 7.5;
+                float wf1 = cos(fy + sin(lat * 5.2 - timeSec * 2.1));
+                float wf2 = sin(lat * 7.5 + cos(fy * 0.8));
+                vec3 tang = (abs(N.x) > 0.5) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+                N = normalize(N + vec3(0.0, wf1 * 0.09, 0.0) + tang * (wf2 * 0.06));
+            }
+        }
+    } else if (mat.modeFlagsTex.x == 0u) {
+        // 矿石方块纹素级光学分类：岩石基底保持 100% 粗糙漫反射，仅高彩度/高对比矿脉晶粒纹素具备受光光泽！
+        if ((mat.modeFlagsTex.y & 16384u) != 0u) {
+            float maxC = max(alb.r, max(alb.g, alb.b));
+            float minC = min(alb.r, min(alb.g, alb.b));
+            float chroma = maxC - minC;
+            float luma = dot(alb, vec3(0.299, 0.587, 0.114));
+            float veinMask = clamp(max(smoothstep(0.055, 0.16, chroma), smoothstep(0.32, 0.58, luma)), 0.0, 1.0);
+            rough = mix(0.92, 0.24, veinMask);
+            bool warmMetalVein = (alb.r > alb.b * 1.25);  // 金/铜/铁/远古残骸矿脉具金属性受光色泽，钻石/绿宝石/青金石具晶体光泽
+            metal = veinMask * (warmMetalVein ? 0.82 : 0.18);
+        }
+        if (feat.microRelief) {
+            N = computeMicroReliefNormal(mat, N, h.uv, h.t);
+        }
+        // 雨水薄水膜真实 Snell 折射光学（不篡改覆盖原版贴图颜色，光线穿过涟漪薄水膜发生微距折射偏折！）
+        if (feat.weatherFx && rainAmt > 0.03 && h.geomNormal.y > 0.65 && !h.isDynamic && !h.isViewModel && h.position.y <= 158.0) {
+            bool skyOpen = (h.t < 64.0) ? isSkyOpenVerticalBricks(h.position + vec3(0.0, 0.12, 0.0)) : true;
+            if (skyOpen && !isSnowBiome) {
+                float cSrf = sampleCloudShadowFast(vec3(h.position.x, 180.0, h.position.z), timeSec, rainAmt);
+                float localRain = clamp(smoothstep(0.06, 0.46, cSrf) * rainAmt, 0.0, 1.0);
+                float wetness = max(localRain, rainAmt * 0.55);
+                float basin = valueNoise2D(h.position.xz * 0.22) * 0.65 + valueNoise2D(h.position.xz * 0.52) * 0.35;
+                puddleAmt = clamp(smoothstep(0.38, 0.58, basin) * wetness, 0.0, 1.0);
+                if (puddleAmt > 0.02 && h.t < 28.0) {
+                    vec3 rip = evalRainRipplesMicro(h.position.xz, timeSec, mix(1.05, 1.55, localRain));
+                    float ripW = puddleAmt * max(localRain, 0.25);
+                    vec3 filmN = normalize(vec3(h.geomNormal.x + rip.x * ripW, h.geomNormal.y, h.geomNormal.z + rip.y * ripW));
+                    // 薄水层 (IOR=1.3333) 真实矢量 Snell 折射偏折底层贴图视线，保留 100% 原版贴图细节！
+                    vec3 refrRay = refract(rayD, filmN, 1.0 / 1.3333);
+                    vec2 filmShift = (refrRay.xz - rayD.xz) * (0.042 * puddleAmt);
+                    h.uv = clamp(h.uv + filmShift, vec2(0.002), vec2(0.998));
+                    alb = resolveAlbedo(mat, h.position, h.uv) * h.tintColor;
+                    N = normalize(mix(N, filmN, clamp(puddleAmt * 0.85, 0.0, 0.85)));
+                    splashGlint = rip.z * ripW * 0.65;
+                }
+            }
+        }
+    }
+
+    // 注册/刷新屏幕可见表面的有向光元槽（使用图集预积分面平均反照率 + 精确子体素平面坐标！）
+    bool isSpecialFx = ((mat.modeFlagsTex.y & (4u | 8u | 16u | 32u | 64u)) != 0u);
+    if (!h.isViewModel && !h.isDynamic && mat.modeFlagsTex.x != 2u && !isSpecialFx) {
+        if (((pix.x | pix.y) & 1u) == 0u) {
+            uint lod = choosePatchLod(h.position);
+            ivec3 pcCoord = computePatchCoord(h.position, h.faceDir6, lod);
+            uint64_t key = packPatchKey(pcCoord, h.faceDir6, lod);
+            uint pf6 = encodePatchPlaneFrac6(h.position, pcCoord, h.faceDir6, lod);
+            vec3 patchMeanAlb = resolvePatchMeanAlbedo(mat, h.position) * h.tintColor;
+            touchOrInsertPatchEx(key, patchMeanAlb, pf6, ubo.dimsAndFrame.z, false);
+        }
+    }
+
+    // 仅真正透明光学介质（水/玻璃/染色玻璃/遮光玻璃/冰/粘液块/蜂蜜块/地狱门）进入折射波前队列！
+    // 所有固体方块绝不发射平面镜反射射线，彻底根除石头/石英/铁矿石变镜子的伪影！
+    bool needsWavefrontSpec = (!h.isViewModel && !h.isIntraCloudBolt) && (mat.modeFlagsTex.x == 2u);
+    if (needsWavefrontSpec) {
+        uint maxPix = dims.x * dims.y;
+        uint qIdx = atomicAdd(specCount, 1u);
+        if (qIdx < maxPix) {
+            screenQueues[maxPix + qIdx] = (pix.y << 16u) | pix.x;
+        }
+    }
+
+    uint flags = (h.frontFace ? 1u : 0u)
+               | (h.isDynamic ? 2u : 0u)
+               | (h.isViewModel ? 4u : 0u)
+               | (h.isIntraCloudBolt ? 8u : 0u)
+               | (isWater ? 16u : 0u)
+               | (isWindowGlass ? 32u : 0u)
+               | (h.isBrickHit ? 64u : 0u)
+               | ((h.faceDir6 & 7u) << 8u)
+               | (uint(clamp(round(splashGlint * 255.0), 0.0, 255.0)) << 16u)
+               | (uint(clamp(round(puddleAmt * 255.0), 0.0, 255.0)) << 24u);
+
+    imageStore(uPrimaryHitA, ip, vec4(h.position, h.t));
+    imageStore(uPrimaryHitB, ip, uvec4(h.materialId, packHalf2x16(clamp(h.uv, vec2(0.0), vec2(1.0))), packOctNormal(h.geomNormal), flags));
+    imageStore(uPrimaryAlbedoRough, ip, vec4(alb, rough));
+    imageStore(uPrimaryShadingN, ip, vec4(N, metal));
+}

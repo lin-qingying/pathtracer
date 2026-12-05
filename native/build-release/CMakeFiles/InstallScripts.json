@@ -1,0 +1,11 @@
+{
+	"InstallScripts" : 
+	[
+		"D:/code/minecraft-pathtracer/native/build-release/cmake_install.cmake",
+		"D:/code/minecraft-pathtracer/native/build-release/third_party/nrd/cmake_install.cmake",
+		"D:/code/minecraft-pathtracer/native/build-release/_deps/shadermake-build/cmake_install.cmake",
+		"D:/code/minecraft-pathtracer/native/build-release/_deps/mathlib-build/cmake_install.cmake",
+		"D:/code/minecraft-pathtracer/native/build-release/third_party/rtxdi/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

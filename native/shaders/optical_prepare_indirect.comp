@@ -1,0 +1,38 @@
+#version 460
+
+// 单线程 GPU Indirect Dispatch 命令参数生成器（零 CPU 回读，100% GPU 驱动动态队列调度！）
+layout(local_size_x = 1, local_size_y = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ActivePatchQueueIn {
+    uint activePatchCount;
+    uint residualFixedSum;
+    uint maxResidualBits;
+    uint pad0;
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer ScreenQueueIn {
+    uint penumbraCount;
+    uint specCount;
+    uint pad1;
+    uint pad2;
+};
+
+// 3 个 VkDispatchIndirectCommand（各 3 x uint32 = 12 B -> 对齐至 16 B 步长：0=activePatch, 16=penumbra, 32=spec）
+layout(set = 0, binding = 2, std430) writeonly buffer IndirectCmdsOut {
+    uvec4 cmds[3];
+};
+
+layout(push_constant) uniform PrepPush {
+    uint maxActivePatches;
+    uint maxScreenPixels;
+} pc;
+
+void main() {
+    uint aCnt = min(activePatchCount, pc.maxActivePatches);
+    uint pCnt = min(penumbraCount, pc.maxScreenPixels);
+    uint sCnt = min(specCount, pc.maxScreenPixels);
+
+    cmds[0] = uvec4((aCnt + 63u) / 64u, 1u, 1u, 0u);
+    cmds[1] = uvec4((pCnt + 63u) / 64u, 1u, 1u, 0u);
+    cmds[2] = uvec4((sCnt + 63u) / 64u, 1u, 1u, 0u);
+}

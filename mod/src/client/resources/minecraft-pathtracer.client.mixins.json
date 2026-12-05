@@ -1,0 +1,26 @@
+{
+	"required": true,
+	"package": "com.minecraftpathtracer.client.mixin",
+	"compatibilityLevel": "JAVA_25",
+	"client": [
+		"GameRendererProbeMixin",
+		"LevelExtractorMixin",
+		"GameRendererTakeoverMixin",
+		"TerrainTakeoverMixin",
+		"TerrainPipelinesMixin",
+		"SectionCompileMixin",
+		"ChunkSectionsAccessors",
+		"FrontendGpuSurfaceBlitMixin",
+		"FrameTimingMixin",
+		"FrontendGpuDeviceAccessor",
+		"FrontendGpuSurfaceAccessor",
+		"VulkanFeatureSetsMixin",
+		"VulkanGpuSurfaceAccessor"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	},
+	"overwrites": {
+		"requireAnnotations": true
+	}
+}

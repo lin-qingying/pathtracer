@@ -1,0 +1,63 @@
+{
+	"bmi-installation" : null,
+	"compiler-frontend-variant" : "MSVC",
+	"compiler-id" : "MSVC",
+	"compiler-simulate-id" : "",
+	"config" : "Release",
+	"cxx-modules" : {},
+	"database-info" : null,
+	"dir-cur-bld" : "D:/code/minecraft-pathtracer/native/build-release/third_party/nrd",
+	"dir-cur-src" : "D:/code/minecraft-pathtracer/native/third_party/nrd",
+	"dir-top-bld" : "D:/code/minecraft-pathtracer/native/build-release",
+	"dir-top-src" : "D:/code/minecraft-pathtracer/native",
+	"exports" : [],
+	"forward-modules-from-target-dirs" : [],
+	"include-dirs" : 
+	[
+		"D:\\code\\minecraft-pathtracer\\native\\third_party\\nrd\\Include",
+		"D:\\code\\minecraft-pathtracer\\native\\third_party\\nrd\\_Shaders",
+		"_deps\\mathlib-src\\.",
+		"_deps\\shadermake-src"
+	],
+	"language" : "CXX",
+	"linked-target-dirs" : [],
+	"module-dir" : "D:/code/minecraft-pathtracer/native/build-release/third_party/nrd/CMakeFiles/NRD.dir",
+	"sources" : 
+	{
+		"third_party/nrd/CMakeFiles/NRD.dir/Source/InstanceImpl.cpp.obj" : 
+		{
+			"language" : "CXX",
+			"source" : "D:/code/minecraft-pathtracer/native/third_party/nrd/Source/InstanceImpl.cpp"
+		},
+		"third_party/nrd/CMakeFiles/NRD.dir/Source/Reblur.cpp.obj" : 
+		{
+			"language" : "CXX",
+			"source" : "D:/code/minecraft-pathtracer/native/third_party/nrd/Source/Reblur.cpp"
+		},
+		"third_party/nrd/CMakeFiles/NRD.dir/Source/Reference.cpp.obj" : 
+		{
+			"language" : "CXX",
+			"source" : "D:/code/minecraft-pathtracer/native/third_party/nrd/Source/Reference.cpp"
+		},
+		"third_party/nrd/CMakeFiles/NRD.dir/Source/Relax.cpp.obj" : 
+		{
+			"language" : "CXX",
+			"source" : "D:/code/minecraft-pathtracer/native/third_party/nrd/Source/Relax.cpp"
+		},
+		"third_party/nrd/CMakeFiles/NRD.dir/Source/Sigma.cpp.obj" : 
+		{
+			"language" : "CXX",
+			"source" : "D:/code/minecraft-pathtracer/native/third_party/nrd/Source/Sigma.cpp"
+		},
+		"third_party/nrd/CMakeFiles/NRD.dir/Source/Timer.cpp.obj" : 
+		{
+			"language" : "CXX",
+			"source" : "D:/code/minecraft-pathtracer/native/third_party/nrd/Source/Timer.cpp"
+		},
+		"third_party/nrd/CMakeFiles/NRD.dir/Source/Wrapper.cpp.obj" : 
+		{
+			"language" : "CXX",
+			"source" : "D:/code/minecraft-pathtracer/native/third_party/nrd/Source/Wrapper.cpp"
+		}
+	}
+}

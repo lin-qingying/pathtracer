@@ -1,0 +1,12 @@
+# This is a generated file and its contents are an internal implementation detail.
+# The download step will be re-executed if anything in this file changes.
+# No other meaning or use of this file is supported.
+
+method=url
+command=C:/Program Files/CMake/bin/cmake.exe;-DCMAKE_MESSAGE_LOG_LEVEL=VERBOSE;-P;D:/code/minecraft-pathtracer/native/build-release/CMakeFiles/fc-stamp/mathlib/download-mathlib.cmake;COMMAND;C:/Program Files/CMake/bin/cmake.exe;-DCMAKE_MESSAGE_LOG_LEVEL=VERBOSE;-P;D:/code/minecraft-pathtracer/native/build-release/CMakeFiles/fc-stamp/mathlib/verify-mathlib.cmake;COMMAND;C:/Program Files/CMake/bin/cmake.exe;-DCMAKE_MESSAGE_LOG_LEVEL=VERBOSE;-P;D:/code/minecraft-pathtracer/native/build-release/CMakeFiles/fc-stamp/mathlib/extract-mathlib.cmake
+source_dir=D:/code/minecraft-pathtracer/native/build-release/_deps/mathlib-src
+work_dir=D:/code/minecraft-pathtracer/native/build-release/_deps
+url(s)=https://github.com/NVIDIA-RTX/MathLib/archive/refs/tags/v11.zip
+hash=
+      no_extract=
+

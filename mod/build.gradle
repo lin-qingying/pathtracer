@@ -1,0 +1,171 @@
+plugins {
+	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+}
+
+version = project.mod_version
+group = project.mod_group
+
+base {
+	archivesName = 'minecraft-pathtracer'
+}
+
+loom {
+	splitEnvironmentSourceSets()
+
+	mods {
+		"minecraft-pathtracer" {
+			sourceSet sourceSets.main
+			sourceSet sourceSets.client
+		}
+	}
+
+	// In-game validation run config. Remove/disable pathtracer.enabled to
+	// verify the vanilla fallback path.
+	//
+	// The takeover uses two symmetric runs for the 2x yardstick:
+	//   baseline: -Dpathtracer.enabled=false -Dpathtracer.profiling=true
+	//   takeover: -Dpathtracer.enabled=true  -Dpathtracer.profiling=true
+	// Both must have the profiler on so the A/B numbers come from one sampler.
+	// Property values come from Gradle properties so they can be switched
+	// without editing this file: ./gradlew :mod:runClient -Ppt.enabled=true
+	runs {
+		client {
+			def enable = providers.gradleProperty('pt.enabled').orElse('false').get()
+			def presentEnabled = providers.gradleProperty('pt.present').orElse('false').get()
+			def smokeFrames = providers.gradleProperty('pt.smokeFrames').orElse('0').get()
+			def captureFrame = providers.gradleProperty('pt.captureFrame').orElse('0').get()
+			def capturePath = providers.gradleProperty('pt.capturePath').orElse('').get()
+			def resizeFrame = providers.gradleProperty('pt.resizeFrame').orElse('0').get()
+			def resizeWidth = providers.gradleProperty('pt.resizeWidth').orElse('1280').get()
+			def resizeHeight = providers.gradleProperty('pt.resizeHeight').orElse('720').get()
+			def validation = providers.gradleProperty('pt.validation').orElse('false').get()
+			def screenCaptureFrame = providers.gradleProperty('pt.screenCaptureFrame').orElse('0').get()
+			def screenCaptureFile = providers.gradleProperty('pt.screenCaptureFile').orElse('').get()
+			def thirdPersonFrame = providers.gradleProperty('pt.thirdPersonFrame').orElse('0').get()
+			def thirdPersonFile = providers.gradleProperty('pt.thirdPersonFile').orElse('').get()
+			def mobShowcase = providers.gradleProperty('pt.mobShowcase').orElse('false').get()
+			def testHoldGrass = providers.gradleProperty('pt.testHoldGrass').orElse('false').get()
+			def testPlaceAndTrident = providers.gradleProperty('pt.testPlaceAndTrident').orElse('false').get()
+			def testStorm = providers.gradleProperty('pt.testStorm').orElse('false').get()
+			def showcaseDay = providers.gradleProperty('pt.showcaseDay').orElse('false').get()
+			def showcaseNight = providers.gradleProperty('pt.showcaseNight').orElse('false').get()
+			def showcaseEnd = providers.gradleProperty('pt.showcaseEnd').orElse('false').get()
+			def showcaseNether = providers.gradleProperty('pt.showcaseNether').orElse('false').get()
+			def testVideoUi = providers.gradleProperty('pt.testVideoUi').orElse('').get()
+			def vanillaExitFrame = providers.gradleProperty('pt.vanillaExitFrame').orElse('0').get()
+			def benchScale = providers.gradleProperty('pt.benchScale').orElse('').get()
+			def benchSpp = providers.gradleProperty('pt.benchSpp').orElse('0').get()
+			def benchBounces = providers.gradleProperty('pt.benchBounces').orElse('0').get()
+			def profile = providers.gradleProperty('pt.profiling').orElse('true').get()
+			def terrain = providers.gradleProperty('pt.terrain').orElse('false').get()
+			def capabilitiesOnly = providers.gradleProperty('pt.capabilitiesOnly').orElse('false').get()
+			def capabilitiesExitAfterPresents = providers.gradleProperty('pt.capabilitiesExitAfterPresents').orElse('0').get()
+			// 报告由真实运行时生成；专项会话不加载 Native DLL。
+			vmArgs "-Dpathtracer.capabilities.only=${capabilitiesOnly}",
+			       "-Dpathtracer.capabilities.exitAfterPresents=${capabilitiesExitAfterPresents}",
+			       "-Dpathtracer.capabilities.report=${rootProject.file('docs/p0-ui-device-capabilities.md').absolutePath}"
+			// Optional: jump straight into a world so a validation run does not
+			// need a human at the menu. Empty means "stay on the title screen".
+			def world = providers.gradleProperty('pt.world').orElse('').get()
+			vmArgs "-Dpathtracer.enabled=${enable}",
+			       "-Dpathtracer.present.enabled=${presentEnabled}",
+			       "-Dpathtracer.present.smokeFrames=${smokeFrames}",
+			       "-Dpathtracer.present.captureFrame=${captureFrame}",
+			       "-Dpathtracer.present.capturePath=${capturePath}",
+			       "-Dpathtracer.present.resizeFrame=${resizeFrame}",
+			       "-Dpathtracer.present.resizeWidth=${resizeWidth}",
+			       "-Dpathtracer.present.resizeHeight=${resizeHeight}",
+			       "-Dpathtracer.present.validation=${validation}",
+			       "-Dpathtracer.screenCaptureFrame=${screenCaptureFrame}",
+			       "-Dpathtracer.screenCaptureFile=${screenCaptureFile}",
+			       "-Dpathtracer.thirdPersonFrame=${thirdPersonFrame}",
+			       "-Dpathtracer.thirdPersonFile=${thirdPersonFile}",
+			       "-Dpathtracer.mobShowcase=${mobShowcase}",
+			       "-Dpathtracer.testHoldGrass=${testHoldGrass}",
+			       "-Dpathtracer.testPlaceAndTrident=${testPlaceAndTrident}",
+			       "-Dpathtracer.testStorm=${testStorm}",
+			       "-Dpathtracer.showcaseDay=${showcaseDay}",
+			       "-Dpathtracer.showcaseNight=${showcaseNight}",
+			       "-Dpathtracer.showcaseEnd=${showcaseEnd}",
+			       "-Dpathtracer.showcaseNether=${showcaseNether}",
+			       "-Dpathtracer.testVideoUi=${testVideoUi}",
+			       "-Dpathtracer.vanillaExitFrame=${vanillaExitFrame}",
+			       "-Dpathtracer.bench.scale=${benchScale}",
+			       "-Dpathtracer.bench.spp=${benchSpp}",
+			       "-Dpathtracer.bench.bounces=${benchBounces}",
+			       "-Dpathtracer.profiling=${profile}",
+			       "-Dpathtracer.terrain.renderpearl=${terrain}",
+			       "-Dpathtracer.compose=false",
+			       "-Dpathtracer.shader=D:/code/minecraft-pathtracer/native/shaders/world.comp.spv",
+			       "-Djava.library.path=D:/code/minecraft-pathtracer/native/build-release",
+			       "--enable-native-access=ALL-UNNAMED"
+			programArgs "--graphicsBackend", "vulkan"
+			if (!world.isEmpty()) {
+				programArgs "--quickPlaySingleplayer", world
+			}
+		}
+	}
+}
+
+repositories {
+	mavenCentral()
+}
+
+// Ensure generated struct bindings are in sync with bridge/frame.idl.
+// Interpreter resolution: PYTHON env var first, then 'python'. On Windows the
+// PATH default may hit the Microsoft Store stub (exit 9009), so set PYTHON.
+tasks.register('checkStructBindings', Exec) {
+	workingDir rootProject.projectDir
+	def py = System.getenv('PYTHON') ?: 'python'
+	commandLine py, 'tools/gen_structs.py', '--check'
+	ignoreExitValue false
+}
+tasks.named('check') {
+	dependsOn 'checkStructBindings'
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+}
+
+// 配置持久化检查使用独立 Java 入口，不依赖游戏启动或 Native DLL，也不引入测试框架。
+sourceSets {
+	rendererSettingsChecks {
+		java.srcDir 'src/rendererSettingsChecks/java'
+		compileClasspath += sourceSets.client.output + sourceSets.client.compileClasspath
+		runtimeClasspath += output + compileClasspath
+	}
+}
+
+tasks.register('verifyRendererSettings', JavaExec) {
+	dependsOn tasks.named('rendererSettingsChecksClasses')
+	classpath = sourceSets.rendererSettingsChecks.runtimeClasspath
+	mainClass = 'com.minecraftpathtracer.client.config.RendererSettingsStoreCheck'
+	jvmArgs '-Dfile.encoding=UTF-8', '-Dstdout.encoding=UTF-8', '-Dstderr.encoding=UTF-8'
+	workingDir project.projectDir
+	args layout.buildDirectory.dir('reports/renderer-settings').get().asFile.absolutePath
+}
+
+tasks.named('check') {
+	dependsOn 'verifyRendererSettings'
+}
+
+processResources {
+	def modVersion = project.version.toString()
+	inputs.property "version", modVersion
+
+	filesMatching("fabric.mod.json") {
+		expand "version": modVersion
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 25
+}
+
+java {
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
+}

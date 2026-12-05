@@ -1,0 +1,15 @@
+ninja_dyndep_version = 1.0
+build third_party\nrd\CMakeFiles\NRD.dir\Source\InstanceImpl.cpp.obj: dyndep
+
+build third_party\nrd\CMakeFiles\NRD.dir\Source\Reblur.cpp.obj: dyndep
+
+build third_party\nrd\CMakeFiles\NRD.dir\Source\Reference.cpp.obj: dyndep
+
+build third_party\nrd\CMakeFiles\NRD.dir\Source\Relax.cpp.obj: dyndep
+
+build third_party\nrd\CMakeFiles\NRD.dir\Source\Sigma.cpp.obj: dyndep
+
+build third_party\nrd\CMakeFiles\NRD.dir\Source\Timer.cpp.obj: dyndep
+
+build third_party\nrd\CMakeFiles\NRD.dir\Source\Wrapper.cpp.obj: dyndep
+

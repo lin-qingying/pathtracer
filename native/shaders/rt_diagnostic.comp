@@ -1,0 +1,155 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// 独立 RT 设备验证着色器（硬件 rayQueryEXT 主射线 + 阴影射线）：
+// 1. 严格使用 rayQueryGetIntersectionBarycentricsEXT 重心插值求取精确命中点与插值属性，
+//    绝不固定取三角形顶点 v0；
+// 2. 按每三角形正式 materialId 索引材质属性（Lambert 漫反射 + 自发光 + 天空环境），
+//    绝不硬编码 blockId == 0 或固定 blockId 判透明；
+// 3. 直接写入共享输出槽（rgba8），零 GPU->CPU 回读。
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2D uOutputImage;
+layout(set = 0, binding = 1) uniform accelerationStructureEXT uTlas;
+
+// 每个三角形 3 个顶点，单顶点 32 字节（8 floats）：
+//   pos(3f) | materialId(uint bits) | normal(3f) | pad(1f)
+struct DiagVertex {
+    vec4 posAndMat;   // xyz = 世界坐标, w = floatBitsToUint -> materialId
+    vec4 normalPad;   // xyz = 表面法线, w = 保留
+};
+
+layout(set = 0, binding = 2) readonly buffer GeometryBuffer {
+    DiagVertex vertices[];
+};
+
+layout(push_constant) uniform FrameParams {
+    vec4 camPosAndTanHalfFov;  // xyz = 相机位置, w = tan(fovY / 2)
+    vec4 camRight;             // xyz = 右轴
+    vec4 camUp;                // xyz = 上轴
+    vec4 camForward;           // xyz = 前轴
+    vec4 sunDirAndTime;        // xyz = 指向太阳单位向量, w = 帧动画相位
+    uvec4 dimsAndFrame;        // x = width, y = height, z = frameSeqLo, w = frameSeqHi
+} pc;
+
+struct Material {
+    vec3 albedo;
+    vec3 emission;
+};
+
+Material resolveMaterial(uint materialId, vec3 hitPos) {
+    Material m;
+    m.emission = vec3(0.0);
+    if (materialId == 1u) {
+        // 棋盘格地面材质：验证重心插值后的空间连续性（若命中点塌缩到 v0，棋盘格会完全失效）
+        float checker = mod(floor(hitPos.x * 2.0) + floor(hitPos.z * 2.0), 2.0);
+        m.albedo = mix(vec3(0.20, 0.58, 0.24), vec3(0.30, 0.72, 0.32), checker);
+    } else if (materialId == 2u) {
+        // 石柱材质
+        m.albedo = vec3(0.56, 0.57, 0.60);
+    } else if (materialId == 3u) {
+        // 自发光灯块材质
+        m.albedo = vec3(1.0, 0.85, 0.55);
+        m.emission = vec3(1.8, 1.35, 0.75);
+    } else {
+        // 未定义材质显式高亮品红，绝不静默伪装
+        m.albedo = vec3(1.0, 0.0, 1.0);
+    }
+    return m;
+}
+
+vec3 evaluateSky(vec3 dir, vec3 sunDir) {
+    float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 horizon = vec3(0.56, 0.74, 0.96);
+    vec3 zenith = vec3(0.14, 0.34, 0.78);
+    vec3 sky = mix(horizon, zenith, pow(t, 0.7));
+    float sunAmt = max(dot(dir, sunDir), 0.0);
+    sky += vec3(1.0, 0.92, 0.75) * pow(sunAmt, 64.0) * 1.2;
+    return sky;
+}
+
+bool traceShadow(vec3 origin, vec3 dir, float tMax) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, uTlas,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        0xFFu, origin, 0.002, dir, tMax);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false)
+                == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            rayQueryConfirmIntersectionEXT(rq);
+        }
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true)
+        == gl_RayQueryCommittedIntersectionTriangleEXT;
+}
+
+void main() {
+    uvec2 pix = gl_GlobalInvocationID.xy;
+    uvec2 dims = pc.dimsAndFrame.xy;
+    if (pix.x >= dims.x || pix.y >= dims.y) return;
+
+    vec2 uv = (vec2(pix) + 0.5) / vec2(dims);
+    vec2 ndc = uv * 2.0 - 1.0;
+    // Vulkan 屏幕坐标 y=0 在顶部，翻转 y 令相机上轴朝屏幕上方
+    ndc.y = -ndc.y;
+    float aspect = float(dims.x) / float(dims.y);
+    float tanHalf = pc.camPosAndTanHalfFov.w;
+
+    vec3 rayO = pc.camPosAndTanHalfFov.xyz;
+    vec3 rayD = normalize(
+        pc.camRight.xyz * (ndc.x * aspect * tanHalf) +
+        pc.camUp.xyz * (ndc.y * tanHalf) +
+        pc.camForward.xyz);
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsOpaqueEXT, 0xFFu, rayO, 0.001, rayD, 256.0);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false)
+                == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            rayQueryConfirmIntersectionEXT(rq);
+        }
+    }
+
+    vec3 sunDir = normalize(pc.sunDirAndTime.xyz);
+    vec3 radiance;
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true)
+            != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        radiance = evaluateSky(rayD, sunDir);
+    } else {
+        uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        uint baseV = primIdx * 3u;
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        float w0 = 1.0 - bary.x - bary.y;
+
+        DiagVertex v0 = vertices[baseV + 0u];
+        DiagVertex v1 = vertices[baseV + 1u];
+        DiagVertex v2 = vertices[baseV + 2u];
+
+        // 精确重心插值求命中位置与法线
+        vec3 hitPos = v0.posAndMat.xyz * w0 + v1.posAndMat.xyz * bary.x + v2.posAndMat.xyz * bary.y;
+        vec3 N = normalize(v0.normalPad.xyz * w0 + v1.normalPad.xyz * bary.x + v2.normalPad.xyz * bary.y);
+        if (dot(N, rayD) > 0.0) N = -N;
+
+        uint materialId = floatBitsToUint(v0.posAndMat.w);
+        Material mat = resolveMaterial(materialId, hitPos);
+
+        if (dot(mat.emission, vec3(1.0)) > 0.0) {
+            radiance = mat.emission;
+        } else {
+            vec3 skyFill = mix(vec3(0.18, 0.22, 0.28), vec3(0.28, 0.38, 0.52), N.y * 0.5 + 0.5);
+            radiance = mat.albedo * skyFill;
+            float nDotL = max(dot(N, sunDir), 0.0);
+            if (nDotL > 0.0 && !traceShadow(hitPos + N * 0.002, sunDir, 256.0)) {
+                radiance += mat.albedo * vec3(1.35, 1.25, 1.10) * nDotL;
+            }
+        }
+    }
+
+    // 简单 Reinhard 色调映射与线性 -> sRGB 编码（正式后处理将在渲染主线独立化）
+    vec3 mapped = radiance / (radiance + vec3(1.0));
+    vec3 srgb = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
+    imageStore(uOutputImage, ivec2(pix), vec4(srgb, 1.0));
+}

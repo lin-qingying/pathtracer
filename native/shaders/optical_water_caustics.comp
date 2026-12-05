@@ -1,0 +1,221 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// 二维浅水波动方程 PDE 求解器 + 精确矢量 Snell-Fresnel 前向光束焦散投射器
+// 1. mode == 0: 推进 CFL 稳定阻尼二维波动方程 ∂_tt h = c^2 ∇^2 h - γ ∂_t h + F，
+//    支持实心岸边 Dirichlet 反射、真实雨滴冲击、以及玩家/生物涉水尾波，同时清零本帧焦散累积格；
+// 2. mode == 1: 对每格 0.25m 水面微元四角执行精确矢量 Snell 折射与 Fresnel 透射，
+//    前向投射至水底并按保守面积通量原子累加；严格满足 η1 == η2 时折射偏折为 0、焦散增益恒等于 1.000000！
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "optical_common.glsl"
+
+layout(push_constant) uniform WaterPush {
+    uint mode;       // 0 = PDE step + clear caustic, 1 = Snell-Fresnel forward caustic splat
+    uint parity;     // 0 = read A -> write B, 1 = read B -> write A
+    float defaultDepth;
+    uint forceSyntheticWave; // 仅用于离线焦散物理验证基准：强制开启可控正弦水面波验证 η1==η2 与能量守恒
+} pc;
+
+vec2 readWave(uint idx) {
+    return (pc.parity == 0u) ? waveStateA[idx] : waveStateB[idx];
+}
+
+void writeWave(uint idx, vec2 v) {
+    if (pc.parity == 0u) waveStateB[idx] = v;
+    else waveStateA[idx] = v;
+}
+
+float readWaveH(ivec2 g) {
+    ivec2 c = clamp(g, ivec2(0), ivec2(int(WAVE_GRID_N) - 1));
+    uint idx = uint(c.y) * WAVE_GRID_N + uint(c.x);
+    return (pc.parity == 0u) ? waveStateA[idx].x : waveStateB[idx].x;
+}
+
+float readUpdatedWaveH(ivec2 g) {
+    ivec2 c = clamp(g, ivec2(0), ivec2(int(WAVE_GRID_N) - 1));
+    uint idx = uint(c.y) * WAVE_GRID_N + uint(c.x);
+    // mode == 1 读取刚更新完成的新高度场
+    return (pc.parity == 0u) ? waveStateB[idx].x : waveStateA[idx].x;
+}
+
+// 精确矢量 Snell 折射（空气 η1 -> 水 η2，严格保证 η1 == η2 时 t === i！）
+vec3 exactSnellRefract(vec3 incDir, vec3 nOut, float eta1, float eta2, out float fresnelR) {
+    float cosI = clamp(-dot(incDir, nOut), 0.0, 1.0);
+    fresnelR = fresnelDielectric(cosI, eta1, eta2);
+    float mu = eta1 / max(eta2, 1e-4);
+    float sinT2 = mu * mu * max(0.0, 1.0 - cosI * cosI);
+    if (sinT2 >= 1.0) {
+        fresnelR = 1.0;
+        return reflect(incDir, nOut);
+    }
+    float cosT = sqrt(max(0.0, 1.0 - sinT2));
+    return normalize(mu * incDir + (mu * cosI - cosT) * nOut);
+}
+
+void splatCausticBilinear(vec2 targetGridPos, float fluxFixed, bool periodicWrap) {
+    vec2 g = targetGridPos - 0.5;
+    ivec2 p0 = ivec2(floor(g));
+    vec2 f = g - vec2(p0);
+    float w00 = (1.0 - f.x) * (1.0 - f.y);
+    float w10 = f.x * (1.0 - f.y);
+    float w01 = (1.0 - f.x) * f.y;
+    float w11 = f.x * f.y;
+    ivec2 cs[4] = ivec2[4](p0, p0 + ivec2(1, 0), p0 + ivec2(0, 1), p0 + ivec2(1, 1));
+    float ws[4] = float[4](w00, w10, w01, w11);
+    for (int k = 0; k < 4; ++k) {
+        ivec2 c = cs[k];
+        if (periodicWrap) {
+            c = ivec2((c.x + int(WAVE_GRID_N)) & int(WAVE_GRID_MASK),
+                      (c.y + int(WAVE_GRID_N)) & int(WAVE_GRID_MASK));
+        } else if (c.x < 0 || c.x >= int(WAVE_GRID_N) || c.y < 0 || c.y >= int(WAVE_GRID_N)) {
+            continue;
+        }
+        uint addV = uint(max(0.0, round(fluxFixed * ws[k])));
+        if (addV > 0u) {
+            atomicAdd(causticAccum[uint(c.y) * WAVE_GRID_N + uint(c.x)], addV);
+        }
+    }
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= WAVE_GRID_N || gid.y >= WAVE_GRID_N) return;
+    uint idx = gid.y * WAVE_GRID_N + gid.x;
+
+    vec2 worldXZ = ubo.waveOriginAndIor.xy + (vec2(gid) + 0.5) * WAVE_CELL_M;
+
+    if (pc.mode == 0u) {
+        // 1. 清零本帧焦散累积格
+        causticAccum[idx] = 0u;
+
+        // 2. 离线可控解析波模式（供焦散折射率/能量守恒验证基准使用）
+        if (pc.forceSyntheticWave != 0u) {
+            float t = ubo.sunRadiance.w;
+            float h = 0.055 * sin(worldXZ.x * 1.9 + t * 2.1) * cos(worldXZ.y * 1.7 - t * 1.6)
+                    + 0.028 * sin((worldXZ.x + worldXZ.y) * 2.8 - t * 2.5);
+            writeWave(idx, vec2(h, h));
+            waterLevelY[idx] = pc.defaultDepth;
+            return;
+        }
+
+        // 3. 边界置零（防环绕回声）
+        if (gid.x == 0u || gid.x == WAVE_GRID_N - 1u || gid.y == 0u || gid.y == WAVE_GRID_N - 1u) {
+            writeWave(idx, vec2(0.0));
+            return;
+        }
+
+        // 4. 实心岸边 Dirichlet 反射条件（波撞击河岸/石柱自动反射！）
+        float surfY = waterLevelY[idx];
+        if (surfY > -1e4) {
+            ivec3 shoreB = ivec3(floor(vec3(worldXZ.x, surfY - 0.15, worldXZ.y)));
+            if (isBrickOpaqueAt(shoreB)) {
+                writeWave(idx, vec2(0.0));
+                return;
+            }
+        }
+
+        // 5. CFL 稳定二维浅水波动方程：h_{n+1} = (2 - γ) h_n - (1 - γ) h_{n-1} + ν^2 ∇^2 h_n + F
+        vec2 st = readWave(idx);
+        float hC = st.x;
+        float hP = st.y;
+        float lap = readWaveH(ivec2(gid) + ivec2( 1,  0))
+                  + readWaveH(ivec2(gid) + ivec2(-1,  0))
+                  + readWaveH(ivec2(gid) + ivec2( 0,  1))
+                  + readWaveH(ivec2(gid) + ivec2( 0, -1))
+                  - 4.0 * hC;
+
+        const float nu2 = 0.18;    // < 0.5 严格 CFL 稳定
+        const float damp = 0.028;  // 物理粘滞衰减
+        float force = 0.0;
+
+        // 微风自然浅水微澜激励
+        float timeSec = ubo.sunRadiance.w;
+        float breeze = sin(worldXZ.x * 2.3 + timeSec * 2.2) * cos(worldXZ.y * 2.7 - timeSec * 1.8) * 0.00055;
+        force += breeze;
+
+        // 真实降雨雨滴随机落点物理冲激（激发向外传播的真·物理圆形扩散波！）
+        float rainAmt = float((ubo.counts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+        bool isSnow = ((ubo.counts.w & 32u) != 0u);
+        if (rainAmt > 0.04 && !isSnow) {
+            float rnd = hash31i(ivec3(int(gid.x), int(ubo.dimsAndFrame.z & 1023u), int(gid.y)));
+            if (rnd > (1.0 - rainAmt * 0.0022)) {
+                force -= 0.038 * rainAmt;
+            }
+        }
+
+        // 玩家/活跃实体涉水物理尾波冲激（人在水中走动激起真实 V 型船首波！）
+        if (ubo.waveImpulse0.w > 0.05) {
+            vec2 dp = worldXZ - ubo.waveImpulse0.xz;
+            float d2 = dot(dp, dp);
+            if (d2 < 0.45) {
+                force -= 0.025 * min(ubo.waveImpulse0.w, 1.5) * exp(-d2 * 6.0);
+            }
+        }
+        if (ubo.waveImpulse1.w > 0.05) {
+            vec2 dp1 = worldXZ - ubo.waveImpulse1.xz;
+            float d21 = dot(dp1, dp1);
+            if (d21 < 0.45) {
+                force -= 0.020 * min(ubo.waveImpulse1.w, 1.5) * exp(-d21 * 6.0);
+            }
+        }
+
+        float hNext = clamp((2.0 - damp) * hC - (1.0 - damp) * hP + nu2 * lap + force, -0.18, 0.18);
+        writeWave(idx, vec2(hNext, hC));
+        return;
+    }
+
+    // ---- mode == 1: 精确矢量 Snell-Fresnel 前向焦散光束投射 ----
+    vec3 sunDir = normalize(ubo.sunDirAndRadius.xyz);
+    if (sunDir.y <= 0.04) {
+        causticAccum[idx] = 65536u;
+        return;
+    }
+    vec3 incDir = -sunDir;  // 指向下方进入水体
+
+    float eta1 = max(ubo.waveOriginAndIor.w, 1.0);
+    float eta2 = max(ubo.waveOriginAndIor.z, 1.0);
+
+    // 读取水深（物理验证模式用 pc.defaultDepth；实时模式在有水面上自动向下探测河床深度）
+    float depth = pc.defaultDepth;
+    if (pc.forceSyntheticWave == 0u) {
+        float wy = waterLevelY[idx];
+        if (wy > -1e4) {
+            float bedDist = traceBricksOpaqueDist(vec3(worldXZ.x, wy - 0.05, worldXZ.y), vec3(0.0, -1.0, 0.0), 0.05, 16.0);
+            depth = (bedDist > 0.05) ? bedDist : 2.5;
+        } else {
+            depth = 2.5;
+        }
+    }
+
+    // 4 个子光束（2x2 细分当前 0.25m 单元，避免焦面附近空洞并精确处理多光束折叠汇聚！）
+    // 每个子光束携带总通量的 1/4（65536 / 4 = 16384），严格通量守恒！
+    vec2 subOffs[4] = vec2[4](vec2(-0.25, -0.25), vec2(0.25, -0.25), vec2(-0.25, 0.25), vec2(0.25, 0.25));
+    for (int s = 0; s < 4; ++s) {
+        vec2 gPos = vec2(gid) + 0.5 + subOffs[s];
+        ivec2 ig = ivec2(floor(gPos));
+        float dhdx = (readUpdatedWaveH(ig + ivec2(1, 0)) - readUpdatedWaveH(ig + ivec2(-1, 0))) * (0.5 / WAVE_CELL_M);
+        float dhdz = (readUpdatedWaveH(ig + ivec2(0, 1)) - readUpdatedWaveH(ig + ivec2(0, -1))) * (0.5 / WAVE_CELL_M);
+        vec3 nOut = normalize(vec3(-dhdx, 1.0, -dhdz));
+
+        float fresnelR;
+        vec3 tDir = exactSnellRefract(incDir, nOut, eta1, eta2, fresnelR);
+        float transWeight = 1.0 - fresnelR;
+
+        // 当 η1 == η2 时，tDir === incDir，平直平移仅偏移统一太阳斜射位移；
+        // 减去未折射参考射线 (incDir) 的刚性水平偏移，使焦散格坐标直接对齐水底接收点！
+        vec2 refrShift = depth * (tDir.xz / max(-tDir.y, 0.15) - incDir.xz / max(-incDir.y, 0.15));
+        vec2 landGrid = gPos + refrShift / WAVE_CELL_M;
+
+        // 周期环绕保护（确保离线能量守恒测试无边损，实时场景平滑落在 64m 域内）
+        bool wrap = (pc.forceSyntheticWave != 0u);
+        if (wrap) {
+            landGrid = mod(landGrid + float(WAVE_GRID_N), float(WAVE_GRID_N));
+        }
+        splatCausticBilinear(landGrid, 16384.0 * transWeight, wrap);
+    }
+}

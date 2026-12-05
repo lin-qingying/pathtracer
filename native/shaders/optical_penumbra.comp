@@ -1,0 +1,99 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// 稀疏半影队列确定性太阳圆盘求积着色器（仅对跨越几何轮廓/镂空树叶/染色玻璃的像素 Indirect 调度！）
+// 使用 12 点黄金角确定性 Vogel 圆盘求积（零时域抖动、零随机噪点），
+// 严格计算真实太阳立体角 Ω_sun 可见面积比与染色玻璃彩色透射阴影：
+// - 同距离下“一片小树叶”与“一堵实心墙”产生截然不同的真实物理半影！
+
+layout(local_size_x = 64, local_size_y = 1) in;
+
+#include "optical_common.glsl"
+
+// 预计算 12 点黄金角确定性 Vogel 单位圆盘求积节点（覆盖整个太阳圆盘无聚团、零抖动）
+const vec2 kVogel12[12] = vec2[12](
+    vec2( 0.204124,  0.000000),
+    vec2(-0.260679,  0.238866),
+    vec2( 0.039891, -0.454738),
+    vec2( 0.365222,  0.397848),
+    vec2(-0.610573, -0.044577),
+    vec2( 0.493280, -0.464995),
+    vec2(-0.068082,  0.732919),
+    vec2(-0.506704, -0.594827),
+    vec2( 0.838424,  0.072576),
+    vec2(-0.684439,  0.568173),
+    vec2( 0.119069, -0.927081),
+    vec2( 0.625198,  0.753415)
+);
+
+void main() {
+    uint qIdx = gl_GlobalInvocationID.x;
+    uvec2 dims = ubo.dimsAndFrame.xy;
+    uint maxPix = dims.x * dims.y;
+    uint count = min(penumbraCount, maxPix);
+    if (qIdx >= count) return;
+
+    uint packedPix = screenQueues[qIdx];
+    ivec2 ip = ivec2(int(packedPix & 0xFFFFu), int(packedPix >> 16u));
+
+    vec4 hitA = imageLoad(uPrimaryHitA, ip);
+    uvec4 hitB = imageLoad(uPrimaryHitB, ip);
+    vec4 albRough = imageLoad(uPrimaryAlbedoRough, ip);
+    vec4 shNMetal = imageLoad(uPrimaryShadingN, ip);
+
+    vec3 hitPos = hitA.xyz;
+    float hitT = hitA.w;
+    vec3 geomN = unpackOctNormal(hitB.z);
+    vec3 alb = albRough.rgb;
+    float rough = albRough.a;
+    vec3 N = normalize(shNMetal.xyz);
+    float metal = shNMetal.w;
+
+    vec2 uv = (vec2(ip) + 0.5) / vec2(dims);
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec3 rayD = normalize(
+        ubo.camRight.xyz * (ndc.x * ubo.camRight.w * ubo.camPosAndTanHalfFov.w) +
+        ubo.camUp.xyz * (ndc.y * ubo.camPosAndTanHalfFov.w) +
+        ubo.camForward.xyz);
+    vec3 V = -rayD;
+
+    FeatureFlags feat = decodeFeatures();
+    vec3 sunDir = normalize(ubo.sunDirAndRadius.xyz);
+    float nDotS = max(dot(N, sunDir), 0.0);
+    if (nDotS <= 0.0) return;
+
+    float angRad = max(ubo.sunDirAndRadius.w, 0.014);
+    float tanR = tan(clamp(angRad, 0.008, 0.05));
+    float maxDist = feat.highShadows ? min(ubo.camForward.w, 224.0) : min(ubo.camForward.w, 128.0);
+    vec3 sT, sB;
+    buildOrthonormalBasis(sunDir, sT, sB);
+
+    vec3 visSum = vec3(0.0);
+    vec3 o = hitPos + geomN * 0.025;
+    for (int i = 0; i < 12; ++i) {
+        vec2 disk = kVogel12[i] * tanR;
+        vec3 sDir = normalize(sunDir + sT * disk.x + sB * disk.y);
+        visSum += traceOpticalTransmittance(o, sDir, maxDist, feat.coloredGlass);
+    }
+    vec3 visAvg = visSum * (1.0 / 12.0);
+    if (dot(visAvg, vec3(1.0)) <= 1e-4) return;
+
+    float rainAmt = float((ubo.counts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+    bool inWater = ((ubo.counts.w & 2u) != 0u);
+    float cShad = (feat.cloudQ > 0u && (ubo.counts.w & 24u) == 0u)
+        ? evalCloudShadow(hitPos, sunDir, ubo.sunRadiance.w, rainAmt) : 1.0;
+    float causticGain = (feat.waterCaustics && inWater && N.y > 0.35)
+        ? samplePhysicalCausticGain(hitPos.xz) : 1.0;
+
+    vec3 fSun = evalBrdf(N, V, sunDir, alb, rough, metal);
+    vec3 sunContrib = fSun * ubo.sunRadiance.xyz * (nDotS * cShad * causticGain) * visAvg;
+    if (inWater) {
+        sunContrib *= exp(-vec3(0.42, 0.13, 0.05) * hitT);
+    }
+
+    vec4 curr = imageLoad(uHdrColor, ip);
+    imageStore(uHdrColor, ip, vec4(curr.rgb + sunContrib, curr.a));
+}

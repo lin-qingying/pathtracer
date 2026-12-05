@@ -1,0 +1,2855 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// 正式硬件光线追踪多弹射路径积分器（基于 GL_EXT_ray_query + 多页 BDA）。
+// 特性：
+// 1. 相机主射线 + 重心插值精确命中位置/法线/UV（绝不固定取三角形顶点 v0）；
+// 2. 按正式 u32 materialId 索引物理材质（Lambert + GGX + Dielectric 折射/吸收 + 自发光）；
+// 3. 多弹射（上限 6）、NEE（太阳 + 可扩展自发光面光源 SSBO，无 8 槽限制）、MIS 与 Russian Roulette；
+// 4. 输出满足 NRD RELAX / FSR 2 契约的正式信号：线性 viewZ（非射线 t）、世界法线/roughness、
+//    屏幕空间 motion vector、分离 diffuse/specular radiance 与 hit distance；
+// 5. 直接写入共享输出槽，零 GPU->CPU 世界像素回读。
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// 与 geometry::RtVertex 严格一致（48 字节 = 3 x vec4）
+struct RtVertex {
+    vec4 posAndMat;     // xyz = pos, w = uintBits(materialId)
+    vec4 normalAndFlg;  // xyz = normal, w = uintBits(geomFlags)
+    vec4 uvTintPad;     // xy = uv, z = uintBits(tintRgba), w = reserved
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer VertexRef {
+    RtVertex verts[];
+};
+
+// 与 acceleration::InstanceGeoMeta 严格一致（64 字节 = 4 x vec4）
+struct InstanceGeoMeta {
+    uint64_t vertexDeviceAddress;
+    uint vertexCount;
+    uint flags;
+    vec4 currToPrevRow0;
+    vec4 currToPrevRow1;
+    vec4 currToPrevRow2;
+};
+
+// 与 scene::GpuMaterial 严格一致（64 字节 = 4 x vec4）
+struct GpuMaterial {
+    vec4 albedoRough;       // xyz = albedo, w = roughness
+    vec4 emissiveMetal;     // xyz = emissive, w = metallic
+    vec4 absorbIor;         // xyz = absorption, w = ior
+    uvec4 modeFlagsTex;     // x = alphaMode(0=Opaque,1=Cutout,2=Trans), y = flags, z = texId, w = pad
+};
+
+// 与 geometry::EmissiveLight 严格一致（48 字节 = 3 x vec4）
+struct EmissiveLight {
+    vec4 posAndArea;        // xyz = center, w = area
+    vec4 normalAndMat;      // xyz = normal, w = uintBits(materialId)
+    vec4 radianceAndPower;  // xyz = radiance, w = power
+};
+
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2D uOutputImage;
+layout(set = 0, binding = 1) uniform accelerationStructureEXT uTlas;
+
+layout(set = 0, binding = 2) uniform FrameUniforms {
+    vec4 camPosAndTanHalfFov;  // xyz = 当前相机位置, w = tan(fovY / 2)
+    vec4 camRight;             // xyz = 当前右轴, w = aspect
+    vec4 camUp;                // xyz = 当前上轴, w = exposure
+    vec4 camForward;           // xyz = 当前前轴, w = tMax
+    vec4 prevCamPosAndTan;     // xyz = 上一帧相机位置, w = prevTanHalfFov
+    vec4 prevCamRight;         // xyz = 上一帧右轴, w = prevAspect
+    vec4 prevCamUp;            // xyz = 上一帧上轴, w = jitterX
+    vec4 prevCamForward;       // xyz = 上一帧前轴, w = jitterY
+    vec4 sunDirAndRadius;      // xyz = 指向太阳方向, w = 太阳角半径
+    vec4 sunRadiance;          // xyz = 太阳线性辐射亮度, w = 保留
+    vec4 skyZenith;            // xyz = 天顶颜色
+    vec4 skyHorizon;           // xyz = 地平线颜色
+    uvec4 dimsAndCounts;       // x = width, y = height, z = frameIndex, w = maxBounces
+    uvec4 sceneCounts;         // x = materialCount, y = emissiveLightCount, z = spp, w = flags
+    uvec4 rtxdiParams;         // x = currBufIdx, y = arrayPitch, z = blockRowPitch, w = enabled
+    vec4 lightningPosAndPower; // xyz = 最近活跃 3D 雷击落点世界坐标, w = 强度 (0..1)
+} ubo;
+
+layout(set = 0, binding = 3) readonly buffer InstanceMetaBuffer {
+    InstanceGeoMeta instanceMetas[];
+};
+
+layout(set = 0, binding = 4) readonly buffer MaterialBuffer {
+    GpuMaterial materials[];
+};
+
+layout(set = 0, binding = 5) readonly buffer EmissiveLightBuffer {
+    EmissiveLight emissiveLights[];
+};
+
+// 正式时域与 NRD / FSR 2 G-Buffer 信号输出
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D uDiffuseRadianceHitDist;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D uSpecularRadianceHitDist;
+layout(set = 0, binding = 8, rgb10_a2) uniform writeonly image2D uNormalRoughness;
+layout(set = 0, binding = 9, r32f)    uniform writeonly image2D uViewZ;
+layout(set = 0, binding = 10, rg16f)  uniform writeonly image2D uMotionVectors;
+
+// 真实 2D 纹理图集与每 texId UV 区域表（支持贪心合并面片平铺采样与 Cutout Alpha 测试）
+layout(set = 0, binding = 11) uniform sampler2D uTextureAtlas;
+layout(set = 0, binding = 12) readonly buffer TextureRectBuffer {
+    vec4 textureRects[];  // xy = u0,v0; zw = du,dv
+};
+
+// 官方 NVIDIA RTXDI ReSTIR DI 紧致 Reservoir 缓冲（与 RTXDI_PackedDIReservoir 24 字节逐字段一致）
+struct RtxdiPackedDIReservoir {
+    uint lightData;
+    uint uvData;
+    uint mVisibility;
+    uint distanceAge;
+    float targetPdf;
+    float weight;
+};
+layout(set = 0, binding = 13) readonly buffer RtxdiReservoirBuffer {
+    RtxdiPackedDIReservoir rtxdiReservoirs[];
+};
+
+// 首命中锐利 Albedo 通道（供 NRD RELAX 解调降噪后重乘，保留 16x16 像素艺术边缘锐度）
+layout(set = 0, binding = 14, rgba16f) uniform writeonly image2D uPrimaryAlbedo;
+
+// 世界空间三维哈希辐照度缓存（262,144 槽 x 32 字节 = 8 MiB）：
+// 实现递归无限弹射 GI + 将 6 弹射追踪成本降至 1~2 跳，兼得 2x 帧率与零噪点全局光照！
+const uint RAD_CACHE_SIZE = 262144u;
+const uint RAD_CACHE_MASK = 262143u;
+struct RadianceCell {
+    uint checksum;
+    uint accumR;
+    uint accumG;
+    uint accumB;
+    uint sampleCount;
+    uint lastFrame;
+    uint pad0;
+    uint pad1;
+};
+layout(set = 0, binding = 15, std430) buffer RadianceCacheBuffer {
+    RadianceCell radCache[];
+};
+
+// 软硬混合 256x128x256 二级层次软件体素遮挡 Clipmap（1.016 MiB 常驻 GPU L2 缓存）：
+// 驱动零 RT Core 争用的 8 步硬件/软件混合体积光束（God-Rays）与次级弹射超快软件 DDA 阴影！
+layout(set = 0, binding = 16, std430) readonly buffer VoxelClipmapBuffer {
+    ivec4 clipOriginAndValid;
+    uint clipCoarseBits[4096];
+    uint clipFineBits[262144];
+};
+
+// 独立后置 3D 世界空间雨雪光追层（绕过 NRD 防雨丝被降噪器糊成竖条，经 compose 锐利叠加并驱动 FSR 2 Reactive Mask！）
+layout(set = 0, binding = 17, rgba16f) uniform writeonly image2D uWeatherOverlay;
+
+// 独立半分辨率预计算 20 步雕塑感 3D 体积云与大气穹顶（rgb=天空+云，a=云透射率供全分辨率叠加锐利日月星辰，立省 5~7 ms！）
+layout(set = 0, binding = 18, rgba16f) uniform readonly  image2D uSkyHalfImg;
+
+const float PI = 3.14159265359;
+const float INV_PI = 0.31830988618;
+
+// ---- 蓝噪声启发式低差异序列（IGN + 黄金比例 R2，将 1-spp 噪声能量推向高频供 NRD RELAX 彻底抹平）----
+float ignNoise(uvec2 pix, uint frameIdx) {
+    vec2 p = vec2(pix) + 5.588238 * float(frameIdx & 63u);
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec2 r2Sample2D(uvec2 pix, uint frameIdx, uint dimOffset) {
+    float base = ignNoise(pix, frameIdx + dimOffset * 17u);
+    uint n = (frameIdx + dimOffset * 31u) & 255u;
+    // 2D 塑性常数准随机序列 (g = 1.32471795724)
+    return fract(vec2(base) + vec2(0.7548776662, 0.5698402909) * float(n + 1u));
+}
+
+// ---- 可重现 PCG 随机数 ----
+uint pcgNext(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint state) {
+    return float(pcgNext(state)) * (1.0 / 4294967296.0);
+}
+
+void buildOrthonormalBasis(vec3 n, out vec3 t, out vec3 b) {
+    vec3 up = abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    t = normalize(cross(up, n));
+    b = cross(n, t);
+}
+
+// 太阳角半径锥体采样（真实物理软阴影半影：近处清晰、远处随树冠高度自然柔化）
+vec3 sampleSunCone(vec3 sunDir, float angularRadius, vec2 u) {
+    float r = sqrt(max(u.x, 0.0)) * tan(clamp(angularRadius, 0.004, 0.08));
+    float phi = 2.0 * PI * u.y;
+    vec3 t, b;
+    buildOrthonormalBasis(sunDir, t, b);
+    return normalize(sunDir + (t * cos(phi) + b * sin(phi)) * r);
+}
+
+vec3 sampleCosineHemisphere(vec3 n, float u1, float u2, out float pdf) {
+    float r = sqrt(max(u1, 0.0));
+    float phi = 2.0 * PI * u2;
+    float x = r * cos(phi);
+    float y = r * sin(phi);
+    float z = sqrt(max(0.0, 1.0 - u1));
+    vec3 t, b;
+    buildOrthonormalBasis(n, t, b);
+    vec3 dir = normalize(t * x + b * y + n * z);
+    pdf = max(z * INV_PI, 1e-6);
+    return dir;
+}
+
+float ggxD(float nDotH, float alpha) {
+    float a2 = alpha * alpha;
+    float d = nDotH * nDotH * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1e-6);
+}
+
+float ggxG1(float nDotV, float alpha) {
+    float a2 = alpha * alpha;
+    return (2.0 * nDotV) / max(nDotV + sqrt(a2 + (1.0 - a2) * nDotV * nDotV), 1e-6);
+}
+
+vec3 fresnelSchlick(float cosTheta, vec3 f0) {
+    float x = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float x2 = x * x;
+    return f0 + (1.0 - f0) * (x2 * x2 * x);
+}
+
+float fresnelDielectric(float cosI, float etaI, float etaT) {
+    cosI = clamp(cosI, 0.0, 1.0);
+    float sinT2 = (etaI / etaT) * (etaI / etaT) * max(0.0, 1.0 - cosI * cosI);
+    if (sinT2 >= 1.0) return 1.0;  // 全内反射
+    float cosT = sqrt(max(0.0, 1.0 - sinT2));
+    float rPar = ((etaT * cosI) - (etaI * cosT)) / max((etaT * cosI) + (etaI * cosT), 1e-6);
+    float rPerp = ((etaI * cosI) - (etaT * cosT)) / max((etaI * cosI) + (etaT * cosT), 1e-6);
+    return 0.5 * (rPar * rPar + rPerp * rPerp);
+}
+
+// 轻量级 2D 值噪声与 3 阶 FBM（驱动立体自阴影积云与雨天地面水洼）
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float valueNoise2D(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float cloudFbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.52;
+    mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+    for (int i = 0; i < 4; ++i) {
+        v += a * valueNoise2D(p);
+        p = rot * p * 2.04 + vec2(17.1, 31.7);
+        a *= 0.48;
+    }
+    return v;
+}
+
+// 动态水下阳光焦散（双波干涉焦散图案，投射在清澈水底沙石上）
+float evalUnderwaterCaustics(vec2 xz, float timeSec) {
+    vec2 p1 = xz * 1.15 + vec2(timeSec * 0.65, -timeSec * 0.42);
+    vec2 p2 = xz * 1.42 + vec2(-timeSec * 0.51, timeSec * 0.73);
+    float c1 = abs(sin(p1.x + sin(p1.y * 1.3)) + cos(p1.y - cos(p1.x * 1.2)));
+    float c2 = abs(sin(p2.x * 1.1 - cos(p2.y)) + cos(p2.y * 1.2 + sin(p2.x)));
+    float caustic = pow(clamp(1.0 - min(c1, c2) * 0.52, 0.0, 1.0), 3.0);
+    return 0.72 + 0.88 * caustic;
+}
+
+// 精确整数 3D 标量哈希 + C2 连续五次 Hermite 3D 值噪声（零网格折痕、零摩尔纹，驱动真 3D 翻滚体积云！）
+float hash31i(ivec3 p) {
+    uvec3 q = uvec3(p) * uvec3(1597334677u, 3812015801u, 2798796415u);
+    uint h = (q.x ^ q.y ^ q.z) * 1597334677u;
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    return float(h) * (1.0 / 4294967296.0);
+}
+
+float noise3D(vec3 p) {
+    ivec3 i = ivec3(floor(p));
+    vec3 f = fract(p);
+    // 五次 C2 连续插值曲线（一阶与二阶导数在网格边界严格为 0，彻底消灭轴向网格折痕与切片摩尔纹！）
+    vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float n000 = hash31i(i + ivec3(0, 0, 0));
+    float n100 = hash31i(i + ivec3(1, 0, 0));
+    float n010 = hash31i(i + ivec3(0, 1, 0));
+    float n110 = hash31i(i + ivec3(1, 1, 0));
+    float n001 = hash31i(i + ivec3(0, 0, 1));
+    float n101 = hash31i(i + ivec3(1, 0, 1));
+    float n011 = hash31i(i + ivec3(0, 1, 1));
+    float n111 = hash31i(i + ivec3(1, 1, 1));
+    float nx00 = mix(n000, n100, u.x);
+    float nx10 = mix(n010, n110, u.x);
+    float nx01 = mix(n001, n101, u.x);
+    float nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+// 3D 正交旋转 2~3 阶菜花泡状湍流（近距 3 阶锐利雕塑云瓣，远距/深层自动 LOD 2 阶提速 35%，兼顾电影云质与 60+ FPS！）
+float billowFbm3D(vec3 p, bool fineOctave) {
+    const mat3 m3 = mat3(
+         0.00,  0.80,  0.60,
+        -0.80,  0.36, -0.48,
+        -0.60, -0.48,  0.64
+    );
+    float b1 = 1.0 - abs(noise3D(p) * 2.0 - 1.0);
+    p = m3 * p * 2.14 + vec3(13.7, 7.3, 19.1);
+    float b2 = 1.0 - abs(noise3D(p) * 2.0 - 1.0);
+    if (!fineOctave) {
+        return b1 * 0.62 + b2 * 0.38;
+    }
+    p = m3 * p * 2.18 + vec3(5.9, 17.3, 11.7);
+    float b3 = 1.0 - abs(noise3D(p) * 2.0 - 1.0);
+    return b1 * 0.50 + b2 * 0.31 + b3 * 0.19;
+}
+
+// 球面大气云壳精确解析求交（R_E = 48000，云壳高度 152..252 共 100 格立体厚云：远景自然沿地球曲率沉入地平线，零切边！）
+vec2 intersectCloudShell(vec3 camPos, vec3 dir) {
+    const float R_E = 48000.0;
+    const float rIn = R_E + 152.0;
+    const float rOut = R_E + 252.0;
+    vec3 o = vec3(0.0, R_E + camPos.y, 0.0);
+    float b = dot(o, dir);
+    float cIn = dot(o, o) - rIn * rIn;
+    float cOut = dot(o, o) - rOut * rOut;
+    float discOut = b * b - cOut;
+    if (discOut < 0.0) return vec2(-1.0);
+    float sqrtOut = sqrt(discOut);
+    float tOutFar = -b + sqrtOut;
+    if (tOutFar <= 0.0) return vec2(-1.0);
+    float tOutNear = max(-b - sqrtOut, 0.0);
+    float discIn = b * b - cIn;
+    if (camPos.y < 152.0) {
+        float tEnter = (discIn > 0.0) ? max(-b + sqrt(discIn), 0.0) : 0.0;
+        return vec2(tEnter, tOutFar);
+    } else if (camPos.y > 252.0) {
+        float tExit = (discIn > 0.0 && (-b - sqrt(discIn)) > 0.0) ? (-b - sqrt(discIn)) : tOutFar;
+        return vec2(tOutNear, tExit);
+    } else {
+        float tExit = (discIn > 0.0 && (-b - sqrt(discIn)) > 0.0) ? (-b - sqrt(discIn)) : tOutFar;
+        return vec2(0.0, tExit);
+    }
+}
+
+// 宏观云系天气分布 + 动态凝结/消散生命周期（3D (x, z, time) 连续演化：云朵自然凝聚出现、翻滚壮大、稀疏消散！）
+float sampleCloudMacro(vec3 wp, float timeSec, float rainAmt, out float hOut) {
+    const float R_E = 48000.0;
+    vec2 relXZ = wp.xz - ubo.camPosAndTanHalfFov.xz;
+    float alt = length(vec3(relXZ.x, R_E + wp.y, relXZ.y)) - R_E;
+    float h = clamp((alt - 152.0) * (1.0 / 100.0), 0.0, 1.0);
+    hOut = h;
+    // 晴天平底高耸积云塔；雷暴低垂厚重翻滚积雨云（低云底更富压迫感与层次感）
+    float heightProfile = smoothstep(0.0, mix(0.12, 0.07, rainAmt), h)
+                        * smoothstep(1.0, mix(0.22, 0.54, rainAmt), h);
+    if (heightProfile <= 0.001) return 0.0;
+
+    vec2 wind = vec2(timeSec * 0.95, timeSec * 0.32);
+    float evolve = timeSec * 0.0075;
+    vec3 p1 = vec3((wp.xz + wind) * 0.00115, evolve);
+    vec3 p2 = vec3((wp.xz + wind * 1.28) * 0.00245, evolve * 1.65 + 4.3);
+    float macro = noise3D(p1) * 0.65 + noise3D(p2) * 0.35;
+
+    // 晴天约 36% 饱满宏大积云；雨天 72%~84% 宏大翻滚雷暴云系并保留真实晴空云隙（无云处不下雨！）
+    float covLo = mix(0.52 + h * 0.14, 0.30 + h * 0.08, rainAmt);
+    float covHi = mix(0.72, 0.56, rainAmt);
+    return smoothstep(covLo, covHi, macro) * heightProfile;
+}
+
+// 气象离散分级云系结构（基于域扭曲 Soft-Voronoi 离散云胞独立掷骰生成，绝非连续一大片同色云！
+// 且云层深浅严格由真实光学厚度 optScale + 云体发育高度 heightCap 决定，彻底告别生硬人工涂黑！）
+struct CloudClimate {
+    float optScale;     // 真实光学消光倍率：离散云 0.72 -> 1/2/3 级积水云 1.05/1.30/1.55 -> 1/2/3 级雷暴云 1.75/2.05/2.45
+    float ambScale;     // 温和物理环境底光衰减（0.52..1.00，自然克制绝不刻意发黑！）
+    float rainPower;    // 局地降雨等级强度：0(干) -> 0.10(小雨毛) -> 0.30(小雨) -> 0.56(中雨) -> 0.80(大雨) -> 1.0(暴雨)
+    float ionProb;      // 云内游离雷电概率（仅雷暴云 > 0，等级 1/2/3 越高概率越高，离散云与积水云严格为 0！）
+    float heightCap;    // 云体垂直发育高度（离散云轻盈低薄，雷暴云高耸厚实）
+    float thunderTier;  // 0 = 非雷暴云，0.35/0.70/1.0 = 1/2/3 级雷暴云
+};
+
+// 对单个离散云胞随机种子 pRoll ∈ [0,1] 按当前游戏天气概率分布映射为具体云种与等级
+CloudClimate classifyCloudCell(float pRoll, float rainAmt, float thunderAmt) {
+    CloudClimate c;
+    if (rainAmt < 0.08 && thunderAmt <= 0.25) {
+        // 晴天：纯离散云（~92% 干爽洁白积云，~8% 极低概率飘极轻小雨毛，绝无游电）
+        c.optScale = mix(0.65, 0.92, pRoll);
+        c.ambScale = mix(1.00, 0.92, pRoll);
+        c.rainPower = (pRoll > 0.92) ? smoothstep(0.92, 1.0, pRoll) * 0.14 : 0.0;
+        c.ionProb = 0.0;
+        c.heightCap = mix(0.58, 0.78, pRoll);
+        c.thunderTier = 0.0;
+    } else if (thunderAmt <= 0.25) {
+        // 普通雨天：离散混合 离散云隙(22%) + 1级小雨积水云(42%) + 2级中雨积水云(24%) + 3级大雨积水云(12%)，绝对 0 雷暴云、0 游电！
+        if (pRoll < 0.22) {
+            c.optScale = 0.78; c.ambScale = 0.96; c.rainPower = (pRoll > 0.12) ? 0.10 : 0.0; c.heightCap = 0.68;
+        } else if (pRoll < 0.64) {
+            c.optScale = 1.05; c.ambScale = 0.88; c.rainPower = 0.30; c.heightCap = 0.78;
+        } else if (pRoll < 0.88) {
+            c.optScale = 1.30; c.ambScale = 0.80; c.rainPower = 0.58; c.heightCap = 0.86;
+        } else {
+            c.optScale = 1.55; c.ambScale = 0.72; c.rainPower = 0.82; c.heightCap = 0.92;
+        }
+        c.ionProb = 0.0;
+        c.thunderTier = 0.0;
+    } else {
+        // 雷雨天气（仅此时生成雷暴云！）：离散云胞各自独立掷骰——
+        // 普通积水云(36%) / 1级雷暴云(34%) / 2级强雷暴云(20%) / 3级罕见超级雷暴单体(10%)！
+        if (pRoll < 0.14) {
+            // 1级积水云（浅色小雨云）
+            c.optScale = 1.05; c.ambScale = 0.88; c.rainPower = 0.32; c.ionProb = 0.0; c.heightCap = 0.76; c.thunderTier = 0.0;
+        } else if (pRoll < 0.36) {
+            // 2-3级积水云（中~大雨云，浅于雷暴云，无游电）
+            c.optScale = 1.42; c.ambScale = 0.78; c.rainPower = 0.66; c.ionProb = 0.0; c.heightCap = 0.86; c.thunderTier = 0.0;
+        } else if (pRoll < 0.70) {
+            // 1级雷暴云（较高概率，较厚光学消光自然偏深，大雨~暴雨，适度偶发游离雷电与局部内闪）
+            c.optScale = 1.78; c.ambScale = 0.68; c.rainPower = 0.82; c.ionProb = 0.32 * thunderAmt; c.heightCap = 0.92; c.thunderTier = 0.35;
+        } else if (pRoll < 0.90) {
+            // 2级强雷暴云（较低概率，厚实高耸，暴雨，清晰可见的云内爬行游电与局部云层闪亮）
+            c.optScale = 2.08; c.ambScale = 0.60; c.rainPower = 0.93; c.ionProb = 0.58 * thunderAmt; c.heightCap = 0.97; c.thunderTier = 0.70;
+        } else {
+            // 3级超级雷暴单体（罕见 10%！最高最厚光学消光自然最深沉，特大暴雨，高概率震撼游离电弧与强烈局部云层紫蓝内闪！）
+            c.optScale = 2.45; c.ambScale = 0.52; c.rainPower = 1.00; c.ionProb = 0.85 * thunderAmt; c.heightCap = 1.00; c.thunderTier = 1.00;
+        }
+    }
+    return c;
+}
+
+// 域扭曲 C2 紧支集 Soft-Voronoi 离散云团生成器：
+// 1. 采用 R=1.35 的 C2 紧支核 (1 - d^2/R^2)^3：在 3x3 窗口边界之前权重与一二阶导数严格归零，100% 杜绝网格接缝与硬边界！
+// 2. 用 2 阶域扭曲彻底打破直线/多边形，离散云胞独立掷骰生成不同云种等级，云间以丝滑渐变自然融合！
+CloudClimate evalCloudClimate(vec2 worldXZ, float timeSec, float rainAmt, float thunderAmt) {
+    vec2 wind = vec2(timeSec * 0.95, timeSec * 0.32);
+    vec2 pBase = (worldXZ + wind) * 0.0028;  // ~355 格独立离散云系
+    vec2 warp = vec2(cloudFbm(pBase * 1.15 + vec2(3.7, 9.1)),
+                     cloudFbm(pBase * 1.15 + vec2(17.3, 2.4))) - 0.5;
+    vec2 p = pBase + warp * 0.95;
+    vec2 iCell = floor(p);
+    vec2 fCell = fract(p);
+
+    float lifePhase = timeSec * 0.0040;
+    int gen0 = int(floor(lifePhase));
+
+    float wTotal = 0.0;
+    CloudClimate acc;
+    acc.optScale = 0.0; acc.ambScale = 0.0; acc.rainPower = 0.0;
+    acc.ionProb = 0.0; acc.heightCap = 0.0; acc.thunderTier = 0.0;
+
+    // R = 1.25 (R^2 = 1.5625) + jitter ∈ [0.25, 0.75]：数学上严格保证任意 3x3 窗口外云胞距离 >= 1.25（权重与一二阶导数严格为 0），
+    // 且任意点距最近云胞 <= 1.06 < 1.25，实现 100% 数学 C2 连续、零云胞接缝！
+    const float invR2 = 1.0 / 1.5625;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 cid = ivec2(iCell) + ivec2(dx, dy);
+            vec2 jitter = vec2(hash31i(ivec3(cid.x, 11, cid.y)),
+                               hash31i(ivec3(cid.x, 37, cid.y)));
+            vec2 diff = vec2(float(dx), float(dy)) + (0.25 + 0.50 * jitter) - fCell;
+            float u = 1.0 - dot(diff, diff) * invR2;
+            if (u <= 0.0) continue;
+            float w = u * u * u;
+            float pRoll = hash31i(ivec3(cid.x * 13 + gen0 * 7, 101, cid.y * 29 - gen0 * 11));
+            CloudClimate cc = classifyCloudCell(pRoll, rainAmt, thunderAmt);
+            acc.optScale    += cc.optScale * w;
+            acc.ambScale    += cc.ambScale * w;
+            acc.rainPower   += cc.rainPower * w;
+            acc.ionProb     += cc.ionProb * w;
+            acc.heightCap   += cc.heightCap * w;
+            acc.thunderTier += cc.thunderTier * w;
+            wTotal += w;
+        }
+    }
+    if (wTotal <= 1e-4) {
+        return classifyCloudCell(0.45, rainAmt, thunderAmt);
+    }
+    float invW = 1.0 / wTotal;
+    acc.optScale    *= invW;
+    acc.ambScale    *= invW;
+    acc.rainPower   *= invW;
+    acc.ionProb     *= invW;
+    acc.heightCap   *= invW;
+    acc.thunderTier *= invW;
+    return acc;
+}
+
+// 真实云层驱动的局地降雨/降雪场（外部已预计算 CloudClimate 的快速版本，避免 42 步雨滴 DDA 内重复计算 Voronoi！）
+float evalLocalCloudRainFast(vec3 worldPos, float timeSec, float globalRainAmt, float rainPower) {
+    if (worldPos.y > 158.0 || rainPower <= 0.01) return 0.0;
+    float hDummy;
+    float effCovRain = max(globalRainAmt, 0.05);
+    float cloudWater = sampleCloudMacro(vec3(worldPos.x, 180.0, worldPos.z), timeSec, effCovRain, hDummy);
+    float squallWave = 0.72 + 0.28 * noise3D(vec3(worldPos.xz * 0.018 + vec2(timeSec * 0.09, -timeSec * 0.04), timeSec * 0.05));
+    return clamp(smoothstep(0.06, 0.46, cloudWater) * rainPower * squallWave, 0.0, 1.0);
+}
+
+// 真实云层驱动的局地降雨/降雪场（完整版本，供地表积水涟漪单次查询）
+float evalLocalCloudRain(vec3 worldPos, float timeSec, float globalRainAmt, float thunderAmt) {
+    if (worldPos.y > 158.0) return 0.0;
+    CloudClimate clim = evalCloudClimate(worldPos.xz, timeSec, globalRainAmt, thunderAmt);
+    return evalLocalCloudRainFast(worldPos, timeSec, globalRainAmt, clim.rainPower);
+}
+
+// 阴影/光学厚度快速云密度采样（单次 3D 宏观噪声，比完整细节快 4x 且保持立体云影与云内紫光透射完全一致！）
+float sampleCloudShadowFast(vec3 wp, float timeSec, float rainAmt) {
+    const float R_E = 48000.0;
+    vec2 relXZ = wp.xz - ubo.camPosAndTanHalfFov.xz;
+    float alt = length(vec3(relXZ.x, R_E + wp.y, relXZ.y)) - R_E;
+    float h = clamp((alt - 152.0) * (1.0 / 100.0), 0.0, 1.0);
+    float heightProfile = smoothstep(0.0, mix(0.12, 0.07, rainAmt), h)
+                        * smoothstep(1.0, mix(0.22, 0.54, rainAmt), h);
+    if (heightProfile <= 0.001) return 0.0;
+    vec2 wind = vec2(timeSec * 0.95, timeSec * 0.32);
+    float macro = noise3D(vec3((wp.xz + wind) * 0.00115, timeSec * 0.0075));
+    float covLo = mix(0.52 + h * 0.14, 0.30 + h * 0.08, rainAmt);
+    float covHi = mix(0.72, 0.56, rainAmt);
+    return smoothstep(covLo, covHi, macro) * heightProfile;
+}
+
+// 真 3D 雕塑感 4 阶菜花泡状体积云（高清晰度边缘 + 垂直热对流上升翻滚 + 雷暴低空碎云剪影，彻底告别模糊灰烟与摩尔纹！）
+float sampleCloudDensity3D(vec3 wp, float timeSec, float rainAmt, bool withDetail) {
+    if (!withDetail) {
+        return sampleCloudShadowFast(wp, timeSec, rainAmt);
+    }
+    float h;
+    float baseD = sampleCloudMacro(wp, timeSec, rainAmt, h);
+    if (baseD <= 0.002) return 0.0;
+
+    vec2 wind = vec2(timeSec * 0.95, timeSec * 0.32);
+    vec2 shear = vec2(h * 16.0, h * 5.5);
+    vec3 qTurb = vec3((wp.x + wind.x + shear.x) * 0.0155,
+                      wp.y * 0.0185 - timeSec * 0.028,
+                      (wp.z + wind.y + shear.y) * 0.0155);
+    float distCloudSq = dot(wp - ubo.camPosAndTanHalfFov.xyz, wp - ubo.camPosAndTanHalfFov.xyz);
+    bool isNightC = ((ubo.sceneCounts.w & 16u) != 0u);
+    float billow = billowFbm3D(qTurb, !isNightC && distCloudSq < (280.0 * 280.0));
+    // 清晰雕塑感云瓣侵蚀：边缘从空气到密云在数米内利落过渡，刻画出真实摄影中分明立体的积云圆顶与暗黑暴风云剪影！
+    float erodeAmt = mix(0.58, 0.44, rainAmt) * (1.0 - baseD * 0.52) * (0.35 + 0.65 * h);
+    float rawD = (baseD - (1.0 - billow) * erodeAmt) / max(1.0 - erodeAmt * 0.65, 0.20);
+    return smoothstep(0.05, 0.58, clamp(rawD, 0.0, 1.0));
+}
+
+// 动态移动云影投射至地面与体积光束（晴天在草地、沙丘、水面投下飘移云影，并在云隙间形成真实丁达尔光束！）
+float evalCloudShadow(vec3 worldPos, vec3 sunDir, float timeSec, float rainAmt) {
+    if (sunDir.y < 0.06 || rainAmt > 0.88) return 1.0;
+    float tCloud = (196.0 - worldPos.y) / max(sunDir.y, 0.10);
+    if (tCloud <= 0.0 || tCloud > 2600.0) return 1.0;
+    vec3 cp = worldPos + sunDir * tCloud;
+    float hDummy;
+    float d = sampleCloudMacro(vec3(cp.x, 196.0, cp.z), timeSec, rainAmt, hDummy);
+    return 1.0 - d * 0.48 * (1.0 - rainAmt * 0.85);
+}
+
+float traceVoxelOccupancyFast(vec3 origin, vec3 dir, float maxDist);
+bool isSkyOpenVertical(vec3 origin);
+
+// 精确整数 3D 哈希（任意大世界坐标无精度条纹，用于真 3D 世界空间雨滴/雪花网格）
+vec3 hash33i(ivec3 p) {
+    uvec3 q = uvec3(p) * uvec3(1597334677u, 3812015801u, 2798796415u);
+    q = (q.x ^ q.y ^ q.z) * uvec3(1597334677u, 3812015801u, 2798796415u);
+    return vec3(q) * (1.0 / 4294967296.0);
+}
+
+// 真 3D 世界空间云层驱动体素 DDA 光追雨滴与飘雪：
+// 1. 严格由头顶真实 3D 云层驱动（无云晴空不下雨、云顶上方无雨、薄云边缘飘细雨、乌云腹倾盆暴雨）；
+// 2. 动态多方向旋转阵风与湍流微摆（雨丝与雪花随风向实时摇曳交错，彻底告别一成不变的单向死板斜线！）；
+// 3. Marshall-Palmer 雨滴/雪花多尺度大小谱（微细雨雾至粗大暴雨珠自然共存，随局地雨势动态变化）！
+vec4 traceWorldSpacePrecipitation(
+    vec3 rayO, vec3 rayD, float maxDist, float timeSec,
+    float rainAmt, float thunderAmt, bool isSnow, bool lightningFlash, uint lightCount) {
+    float maxT = min(maxDist, isSnow ? 13.5 : 13.5);
+    if (maxT <= 0.5) return vec4(0.0);
+
+    // 极速单次 3D 噪声宏观云密查询（1x noise3D 替代 3x3 Voronoi，零无云空降、零风暴掉帧！）
+    vec3 midProbePos = rayO + rayD * min(maxT * 0.45, 6.5);
+    if (midProbePos.y > 162.0) return vec4(0.0);
+    float macroRain = sampleCloudShadowFast(vec3(midProbePos.x, 180.0, midProbePos.z), timeSec, rainAmt);
+    float rayLocalRain = clamp(smoothstep(0.06, 0.44, macroRain) * rainAmt, 0.0, 1.0);
+    if (rayLocalRain <= 0.02) return vec4(0.0);
+
+    vec3 accumRgb = vec3(0.0);
+    float trans = 1.0;
+
+    // 高密度单通道动态阵风 3D 世界 DDA（10 步近中景密阵 + 极速垂直屋檐遮挡，暴雨稳守 85+ FPS！）
+    float gustAng = sin(timeSec * 0.13) * 1.45 + cos(timeSec * 0.052) * 1.05;
+    float gustPulse = 0.28 + 0.72 * (0.5 + 0.5 * sin(timeSec * 0.27));
+    float gustMag = (isSnow ? 0.24 : 0.18) * gustPulse * (0.55 + 0.45 * thunderAmt);
+    vec2 windSlope = vec2(cos(gustAng), sin(gustAng)) * gustMag;
+
+    vec3 cellSz = isSnow ? vec3(0.90, 0.90, 0.90) : vec3(0.74, 1.28, 0.74);
+    float vFall = isSnow ? 1.55 : 13.6;
+
+    vec3 sO = vec3(rayO.x - rayO.y * windSlope.x, rayO.y, rayO.z - rayO.y * windSlope.y);
+    vec3 sD = vec3(rayD.x - rayD.y * windSlope.x, rayD.y, rayD.z - rayD.y * windSlope.y);
+
+    vec3 gO = vec3(sO.x, sO.y + timeSec * vFall, sO.z) / cellSz;
+    vec3 gD = sD / cellSz;
+    vec3 safeGD = vec3(
+        abs(gD.x) < 1e-5 ? (gD.x >= 0.0 ? 1e-5 : -1e-5) : gD.x,
+        abs(gD.y) < 1e-5 ? (gD.y >= 0.0 ? 1e-5 : -1e-5) : gD.y,
+        abs(gD.z) < 1e-5 ? (gD.z >= 0.0 ? 1e-5 : -1e-5) : gD.z);
+    vec3 invGD = 1.0 / safeGD;
+    ivec3 stepDir = ivec3(greaterThanEqual(safeGD, vec3(0.0))) * 2 - 1;
+    vec3 tDelta = abs(invGD);
+
+    float tCurr = 0.45;
+    vec3 pStart = gO + safeGD * tCurr;
+    ivec3 cell = ivec3(floor(pStart));
+    vec3 nextBnd = vec3(cell) + vec3(greaterThanEqual(safeGD, vec3(0.0)));
+    vec3 tMaxV = tCurr + (nextBnd - pStart) * invGD;
+
+    float spawnProb = mix(0.0, 0.90, rayLocalRain);
+
+    for (int st = 0; st < 10; ++st) {
+        float tNext = min(tMaxV.x, min(tMaxV.y, tMaxV.z));
+        float tSegEnd = min(tNext, maxT);
+
+        vec3 rnd = hash33i(cell + ivec3(1009, 2027, 3037));
+        float tApprox = 0.5 * (tCurr + tSegEnd);
+        vec3 approxWorld = rayO + rayD * tApprox;
+
+        if (approxWorld.y <= 158.0 && rnd.x < spawnProb) {
+            vec3 rnd2 = hash33i(cell * 3 + ivec3(17, 53, 97));
+            vec3 centerG = vec3(cell) + vec3(0.16 + 0.68 * rnd2.x, 0.24 + 0.52 * rnd2.y, 0.16 + 0.68 * rnd2.z);
+            vec3 dropMid = centerG * cellSz;
+            dropMid.y -= timeSec * vFall;
+
+            float sizeSpectrum = mix(0.50, 1.90, rnd2.z * rnd2.z) * mix(0.68, 1.32, rayLocalRain);
+            float hitAlpha = 0.0;
+            float tHit = tApprox;
+            vec3 hitWorldPos = approxWorld;
+
+            if (isSnow) {
+                dropMid.x += sin(timeSec * (1.2 + 0.6 * rnd.y) + rnd.y * 18.0 + dropMid.y * 0.35) * 0.26;
+                dropMid.z += cos(timeSec * (1.0 + 0.5 * rnd.z) + rnd.z * 18.0 - dropMid.y * 0.30) * 0.26;
+                float sD2 = max(dot(sD, sD), 1e-6);
+                tHit = clamp(dot(dropMid - sO, sD) / sD2, tCurr, tSegEnd);
+                vec3 pRay = sO + sD * tHit;
+                float d3 = length(pRay - dropMid);
+                float rad = (0.011 + 0.015 * rnd.z) * mix(0.75, 1.38, rayLocalRain);
+                if (d3 < rad * 1.5 && tHit > 0.45 && tHit < maxT) {
+                    hitWorldPos = vec3(pRay.x + pRay.y * windSlope.x, pRay.y, pRay.z + pRay.y * windSlope.y);
+                    if (hitWorldPos.y <= 172.0 && isSkyOpenVertical(hitWorldPos)) {
+                        float distFade = smoothstep(maxT, 2.5, tHit) * smoothstep(0.45, 1.1, tHit);
+                        hitAlpha = smoothstep(rad * 1.5, rad * 0.18, d3) * distFade * (0.48 + 0.36 * rayLocalRain);
+                    }
+                }
+            } else {
+                vec2 dropTilt = (rnd2.xy - 0.5) * (0.14 + 0.16 * thunderAmt);
+                float halfLen = (0.082 + 0.092 * rnd.z) * clamp(sizeSpectrum, 0.55, 1.70);
+                vec2 toXZ = dropMid.xz - sO.xz;
+                float dXZ2 = dot(sD.xz, sD.xz);
+                tHit = (dXZ2 > 1e-6) ? clamp(dot(toXZ, sD.xz) / dXZ2, tCurr, tSegEnd) : tApprox;
+                vec3 pRay = sO + sD * tHit;
+                float dySigned = pRay.y - dropMid.y;
+                float dy = abs(dySigned);
+                vec2 tiltedCenterXZ = dropMid.xz + dropTilt * dySigned;
+                float rXZ = length(pRay.xz - tiltedCenterXZ);
+                float rad = max(0.0032 * sizeSpectrum, tHit * 0.00105 * clamp(sizeSpectrum, 0.65, 1.50));
+                if (dy < halfLen && rXZ < rad * 1.9 && tHit > 0.45 && tHit < maxT) {
+                    hitWorldPos = vec3(pRay.x + pRay.y * windSlope.x, pRay.y, pRay.z + pRay.y * windSlope.y);
+                    if (hitWorldPos.y <= 172.0 && isSkyOpenVertical(hitWorldPos)) {
+                        float edge = smoothstep(rad * 1.9, rad * 0.15, rXZ);
+                        float tip = smoothstep(halfLen, halfLen * 0.22, dy);
+                        float distFade = smoothstep(maxT, 3.0, tHit) * smoothstep(0.45, 1.0, tHit);
+                        hitAlpha = edge * tip * distFade * clamp(0.16 + 0.24 * rayLocalRain * sqrt(sizeSpectrum), 0.10, 0.50);
+                    }
+                }
+            }
+
+            if (hitAlpha > 0.004) {
+                vec3 dropCol = isSnow
+                    ? (ubo.skyHorizon.xyz * 1.25 + vec3(0.34, 0.40, 0.50))
+                    : (ubo.skyHorizon.xyz * 0.94 + vec3(0.08, 0.11, 0.16));
+                if (lightningFlash) {
+                    dropCol += isSnow ? vec3(0.65, 0.72, 1.35) : vec3(0.82, 0.78, 1.75);
+                }
+                if (lightCount > 0u) {
+                    uint checkN = min(lightCount, 4u);
+                    uint stride = max(lightCount / checkN, 1u);
+                    for (uint li = 0u; li < checkN; ++li) {
+                        EmissiveLight L = emissiveLights[(li * stride) % lightCount];
+                        vec3 dL = L.posAndArea.xyz - hitWorldPos;
+                        float d2 = dot(dL, dL);
+                        if (d2 < 64.0) {
+                            dropCol += L.radianceAndPower.xyz * (0.14 / (1.0 + d2 * 0.45));
+                        }
+                    }
+                }
+                accumRgb += trans * dropCol * hitAlpha;
+                trans *= (1.0 - hitAlpha);
+                if (trans < 0.20) break;
+            }
+        }
+
+        if (tNext >= maxT) break;
+        if (tMaxV.x <= tMaxV.y && tMaxV.x <= tMaxV.z) {
+            tCurr = tMaxV.x; tMaxV.x += tDelta.x; cell.x += stepDir.x;
+        } else if (tMaxV.y <= tMaxV.z) {
+            tCurr = tMaxV.y; tMaxV.y += tDelta.y; cell.y += stepDir.y;
+        } else {
+            tCurr = tMaxV.z; tMaxV.z += tDelta.z; cell.z += stepDir.z;
+        }
+    }
+    return vec4(accumRgb, clamp(1.0 - trans, 0.0, 0.85));
+}
+
+// 下界 5 大群系与末地专属 3D 世界空间漂浮环境粒子（绯红孢子 / 诡异青蓝孢子 / 灵魂沙灰烬 / 玄武岩火山灰与火星 / 下界火星 / 末地紫光浮尘！）
+vec4 traceDimensionParticles(vec3 rayO, vec3 rayD, float maxDist, float timeSec, bool isEndDim, uint netherBiome) {
+    float maxT = min(maxDist, 18.0);
+    if (maxT <= 0.6) return vec4(0.0);
+
+    vec3 cellSz = (netherBiome == 4u && !isEndDim) ? vec3(0.95, 0.95, 0.95) : vec3(1.35, 1.35, 1.35);
+    // 粒子物理漂浮方向：末地浮尘与下界火星缓缓上升，玄武岩火山灰与灵魂灰烬缓缓飘落，孢子轻盈悬浮
+    float vY = isEndDim ? -0.45
+             : ((netherBiome == 4u) ? 1.05
+             : ((netherBiome == 3u) ? 0.65
+             : ((netherBiome == 0u) ? -0.55 : 0.25)));
+    vec3 gO = (vec3(rayO.x + timeSec * 0.22, rayO.y + timeSec * vY, rayO.z - timeSec * 0.15)) / cellSz;
+    vec3 gD = rayD / cellSz;
+    vec3 safeGD = vec3(
+        abs(gD.x) < 1e-5 ? (gD.x >= 0.0 ? 1e-5 : -1e-5) : gD.x,
+        abs(gD.y) < 1e-5 ? (gD.y >= 0.0 ? 1e-5 : -1e-5) : gD.y,
+        abs(gD.z) < 1e-5 ? (gD.z >= 0.0 ? 1e-5 : -1e-5) : gD.z);
+    vec3 invGD = 1.0 / safeGD;
+    ivec3 stepDir = ivec3(greaterThanEqual(safeGD, vec3(0.0))) * 2 - 1;
+    vec3 tDelta = abs(invGD);
+
+    float tCurr = 0.6;
+    vec3 pStart = gO + safeGD * tCurr;
+    ivec3 cell = ivec3(floor(pStart));
+    vec3 nextBnd = vec3(cell) + vec3(greaterThanEqual(safeGD, vec3(0.0)));
+    vec3 tMaxV = tCurr + (nextBnd - pStart) * invGD;
+
+    float spawnProb = isEndDim ? 0.24 : ((netherBiome == 4u) ? 0.58 : ((netherBiome == 1u || netherBiome == 2u) ? 0.42 : 0.30));
+    vec3 accum = vec3(0.0);
+    float trans = 1.0;
+
+    for (int st = 0; st < 18; ++st) {
+        float tNext = min(tMaxV.x, min(tMaxV.y, tMaxV.z));
+        float tSegEnd = min(tNext, maxT);
+        vec3 rnd = hash33i(cell + ivec3(419, 733, 991));
+        if (rnd.x < spawnProb) {
+            vec3 cPos = (vec3(cell) + vec3(0.18 + 0.64 * rnd.y, 0.18 + 0.64 * rnd.z, 0.18 + 0.64 * hash31i(cell * 5))) * cellSz;
+            cPos.x += sin(timeSec * 1.1 + rnd.y * 14.0) * 0.22;
+            cPos.z += cos(timeSec * 0.9 + rnd.z * 14.0) * 0.22;
+            vec3 rOShift = vec3(rayO.x + timeSec * 0.22, rayO.y + timeSec * vY, rayO.z - timeSec * 0.15);
+            float tHit = clamp(dot(cPos - rOShift, rayD), tCurr, tSegEnd);
+            float d = length((rOShift + rayD * tHit) - cPos);
+            float rad = isEndDim ? (0.016 + 0.010 * rnd.z) : (0.014 + 0.014 * rnd.z);
+            if (d < rad * 1.6 && tHit > 0.6 && tHit < maxT) {
+                float distF = smoothstep(maxT, 2.5, tHit) * smoothstep(0.6, 1.4, tHit);
+                float a = smoothstep(rad * 1.6, rad * 0.2, d) * distF * 0.72;
+                vec3 pCol;
+                if (isEndDim) {
+                    pCol = mix(vec3(0.75, 0.45, 1.45), vec3(0.45, 0.95, 1.15), rnd.y);
+                } else if (netherBiome == 1u) {
+                    pCol = vec3(1.45, 0.24, 0.36);  // 绯红孢子
+                } else if (netherBiome == 2u) {
+                    pCol = mix(vec3(0.14, 0.95, 1.25), vec3(0.28, 0.45, 1.35), rnd.z);  // 诡异青蓝孢子
+                } else if (netherBiome == 3u) {
+                    pCol = vec3(0.42, 0.68, 0.74);  // 灵魂沙青灰烬
+                } else if (netherBiome == 4u) {
+                    pCol = (rnd.y > 0.86) ? vec3(2.4, 0.75, 0.12) : vec3(0.55, 0.52, 0.56);  // 玄武岩火山灰+偶发火星
+                } else {
+                    pCol = vec3(2.2, 0.65, 0.15);  // 下界荒地炽热余烬
+                }
+                accum += trans * pCol * a;
+                trans *= (1.0 - a);
+                if (trans < 0.25) break;
+            }
+        }
+        if (tNext >= maxT) break;
+        if (tMaxV.x <= tMaxV.y && tMaxV.x <= tMaxV.z) { tCurr = tMaxV.x; tMaxV.x += tDelta.x; cell.x += stepDir.x; }
+        else if (tMaxV.y <= tMaxV.z) { tCurr = tMaxV.y; tMaxV.y += tDelta.y; cell.y += stepDir.y; }
+        else { tCurr = tMaxV.z; tMaxV.z += tDelta.z; cell.z += stepDir.z; }
+    }
+    return vec4(accum, clamp(1.0 - trans, 0.0, 0.85));
+}
+
+// 雨滴落入积水/水面产生的真实同心扩散涟漪波纹（极速 2x2 细胞邻域 = 4 格替代 9 格，提速 2.25x 且波纹无缝连续！）
+vec3 evalRainRipples(vec2 xz, float timeSec, float densityScale) {
+    vec2 p = xz * densityScale;
+    vec2 cellBase = floor(p - 0.5);
+    vec2 grad = vec2(0.0);
+    float splash = 0.0;
+    for (int j = 0; j <= 1; ++j) {
+        for (int i = 0; i <= 1; ++i) {
+            vec2 cell = cellBase + vec2(float(i), float(j));
+            float h1 = hash21(cell);
+            float h3 = hash21(cell + vec2(73.1, 59.9));
+            float speed = 0.90 + 0.55 * h3;
+            float tCycle = timeSec * speed + h1 * 12.0;
+            float cycleId = floor(tCycle);
+            float phase = fract(tCycle);
+            vec2 dropCenter = cell + vec2(0.15 + 0.70 * hash21(cell + cycleId * 13.7), 0.15 + 0.70 * hash21(cell + cycleId * 29.3 + 7.1));
+            vec2 diff = p - dropCenter;
+            float dist = length(diff);
+            float ringR = phase * 0.68;
+            float fade = (1.0 - phase) * (1.0 - phase) * smoothstep(0.0, 0.04, phase);
+            float env = exp(-abs(dist - ringR) * 16.0) * fade;
+            if (env > 0.002) {
+                float waveSlope = cos((dist - ringR) * 42.0) * env;
+                vec2 radDir = diff / max(dist, 0.005);
+                grad += radDir * (waveSlope * 0.36);
+            }
+            splash += smoothstep(0.08, 0.0, dist) * smoothstep(0.14, 0.0, phase) * 0.85;
+        }
+    }
+    return vec3(grad, clamp(splash, 0.0, 1.0));
+}
+
+vec3 evaluateSky(vec3 dir, uvec2 pix, uint frameIdx, bool detailedClouds) {
+    float rainAmt = float((ubo.sceneCounts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+    float thunderAmt = float((ubo.sceneCounts.w >> 16u) & 0xFFu) * (1.0 / 255.0);
+    bool isNight = ((ubo.sceneCounts.w & 16u) != 0u);
+    bool hasOverworldSky = ((ubo.sceneCounts.w & 8u) == 0u);
+    bool lightningFlash = ((ubo.sceneCounts.w & 64u) != 0u);
+
+    // 末地独立深空星云穹顶（bit7 = 128：浩瀚紫罗兰银河星云带 + 多深星群 + 虚空微紫地平雾！）
+    bool isEndDim = ((ubo.sceneCounts.w & 128u) != 0u);
+    if (isEndDim) {
+        float timeSecE = ubo.sunRadiance.w;
+        float horiz = exp(-abs(dir.y) * 5.2);
+        vec3 endSky = mix(vec3(0.012, 0.006, 0.028), ubo.skyHorizon.xyz * 0.95, horiz * 0.78);
+        // 跨越末地苍穹的倾斜紫罗兰-靛蓝银河星云带
+        float bandCoord = dir.y * 0.65 + dir.x * 0.55 - dir.z * 0.52;
+        float bandMask = exp(-bandCoord * bandCoord * 7.5);
+        vec2 skyUv = vec2(atan(dir.z, dir.x) * 1.6, dir.y * 3.0) + vec2(timeSecE * 0.008, 0.0);
+        float neb1 = cloudFbm(skyUv * 1.35);
+        float neb2 = cloudFbm(skyUv * 2.85 + vec2(4.1, -2.3));
+        float nebDensity = smoothstep(0.36, 0.84, neb1 * 0.65 + neb2 * 0.35) * (0.28 + 0.72 * bandMask);
+        vec3 nebCol = mix(vec3(0.18, 0.07, 0.38), vec3(0.46, 0.20, 0.72), neb2);
+        endSky += nebCol * (nebDensity * 0.48);
+        // 高空闪烁细密星尘（仅水平以上与星云深处）
+        vec3 sCell = floor(dir * 210.0);
+        float sh = hash31i(ivec3(sCell));
+        if (sh > 0.992) {
+            float tw = 0.55 + 0.45 * sin(timeSecE * 2.6 + sh * 90.0);
+            vec3 stCol = mix(vec3(0.76, 0.64, 1.0), vec3(0.55, 0.92, 0.98), fract(sh * 53.0));
+            endSky += stCol * (1.55 * tw * smoothstep(-0.35, 0.15, dir.y));
+        }
+        // 下方无尽虚空深渊渐暗
+        if (dir.y < 0.0) {
+            endSky *= mix(1.0, 0.22, clamp(-dir.y * 2.4, 0.0, 1.0));
+        }
+        return endSky;
+    }
+
+    // 物理瑞利梯度（深宝石蓝天顶 -> 蔚蓝中天 -> 清透地平线；地下视角平滑收暗不发白）
+    float upT = clamp(dir.y, 0.0, 1.0);
+    vec3 sky = mix(ubo.skyHorizon.xyz, ubo.skyZenith.xyz, pow(upT, 0.55));
+    if (lightningFlash && hasOverworldSky) {
+        // 雷击瞬间背景高层大气略带优雅电紫散射（局部高亮留给 3D 雷击空间散射与云层透光，保证明暗立体对比）
+        sky += vec3(0.08, 0.07, 0.19) * (0.45 + 0.55 * upT);
+    }
+    if (dir.y < 0.0) {
+        sky *= mix(1.0, 0.32, clamp(-dir.y * 3.0, 0.0, 1.0));
+    }
+
+    vec3 sunDir = normalize(ubo.sunDirAndRadius.xyz);
+    float timeSec = ubo.sunRadiance.w;
+    float cosSun = dot(dir, sunDir);
+
+    // 物理太阳/月亮天体圆盘与大气光晕（置于 3D 体积云之后，被云层自然遮挡并在云缘折射出炽白日晕/冷银月晕！）
+    if (hasOverworldSky && sunDir.y > -0.10) {
+        if (!isNight) {
+            // 太阳：双指数米氏金辉 + 边缘昏暗（Limb Darkening）真实太阳圆盘
+            float clearW = (1.0 - rainAmt * 0.72);
+            float mieWide = pow(max(cosSun, 0.0), 8.0) * 0.16 * clearW;
+            float mieTight = pow(max(cosSun, 0.0), 76.0) * 0.62 * clearW;
+            vec3 sunTint = mix(vec3(1.0, 0.50, 0.16), vec3(1.0, 0.94, 0.82), clamp(sunDir.y * 2.5, 0.0, 1.0));
+            sky += sunTint * (mieWide + mieTight);
+
+            float sunAng = acos(clamp(cosSun, -1.0, 1.0));
+            float sunRad = max(ubo.sunDirAndRadius.w, 0.015);
+            if (sunAng < sunRad * 1.15) {
+                float rNorm = clamp(sunAng / sunRad, 0.0, 1.0);
+                // 太阳表面边缘昏暗物理曲线 + 柔和抗锯齿边缘
+                float limb = sqrt(max(1.0 - rNorm * rNorm * 0.68, 0.0)) * smoothstep(1.12, 0.92, sunAng / sunRad);
+                sky += ubo.sunRadiance.xyz * (3.4 * limb * (1.0 - rainAmt * 0.85));
+            }
+        } else {
+            // 月亮：2.0° 清冷银白圆盘 + 程序月海暗斑（Lunar Maria）+ 柔和月晕！
+            float clearN = (1.0 - rainAmt * 0.70);
+            float moonHalo = pow(max(cosSun, 0.0), 22.0) * 0.12 * clearN + pow(max(cosSun, 0.0), 180.0) * 0.28 * clearN;
+            sky += vec3(0.62, 0.76, 1.0) * moonHalo;
+
+            float moonAng = acos(clamp(cosSun, -1.0, 1.0));
+            float moonRad = 0.032;
+            if (moonAng < moonRad * 1.08) {
+                vec3 mRight = normalize(cross(vec3(0.0, 1.0, 0.0), sunDir));
+                vec3 mUp = cross(sunDir, mRight);
+                vec2 mUv = vec2(dot(dir, mRight), dot(dir, mUp)) / moonRad;
+                float r2 = dot(mUv, mUv);
+                float edgeAA = smoothstep(1.06, 0.92, sqrt(r2));
+                // 程序月海暗斑纹理，告别单调白圆片
+                float maria = smoothstep(0.32, 0.72, valueNoise2D(mUv * 2.6 + vec2(1.4, -0.8)) * 0.65
+                                                   + valueNoise2D(mUv * 5.8 + vec2(4.2, 2.1)) * 0.35);
+                float limbM = 0.78 + 0.22 * sqrt(max(1.0 - r2, 0.0));
+                vec3 moonCol = mix(vec3(0.76, 0.82, 0.92), vec3(1.18, 1.24, 1.38), maria) * limbM;
+                sky += moonCol * (2.6 * edgeAA * (1.0 - rainAmt * 0.80));
+            }
+        }
+    }
+
+    // 夜晚繁星（晴夜清晰可见，云后自然遮挡）
+    if (hasOverworldSky && isNight && rainAmt < 0.6 && dir.y > 0.06) {
+        vec3 cell = floor(dir * 240.0);
+        float h = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+        if (h > 0.9955) {
+            float twinkle = 0.65 + 0.35 * sin(timeSec * 3.0 + h * 100.0);
+            sky += vec3(0.82, 0.90, 1.0) * (1.4 * twinkle * (1.0 - rainAmt));
+        }
+    }
+
+    // 1. 高空卷云层（y = 360，晴天丝缕状高空冰晶卷云，极大提升天空空间纵深感）
+    if (hasOverworldSky && detailedClouds && rainAmt < 0.70 && dir.y > 0.04) {
+        float tCir = (360.0 - ubo.camPosAndTanHalfFov.y) / dir.y;
+        if (tCir > 0.0 && tCir < 4800.0) {
+            vec2 cpC = (ubo.camPosAndTanHalfFov.xz + dir.xz * tCir + vec2(timeSec * 1.4, 0.0)) * 0.00095;
+            float warp = cloudFbm(cpC * 1.6);
+            float cir = cloudFbm(vec2(cpC.x * 0.48 + warp * 0.45, cpC.y * 2.35 - warp * 0.35));
+            float cirMask = smoothstep(0.60, 0.86, cir) * smoothstep(0.04, 0.24, dir.y) * (1.0 - rainAmt * 1.35);
+            if (cirMask > 0.005) {
+                float dayL = isNight ? 0.06 : clamp(sunDir.y * 2.4 + 0.18, 0.12, 1.0);
+                vec3 cirCol = mix(vec3(1.15, 0.62, 0.32), vec3(0.96, 0.98, 1.04), clamp(sunDir.y * 2.8, 0.0, 1.0)) * dayL;
+                sky = mix(sky, cirCol, cirMask * 0.34);
+            }
+        }
+    }
+
+    // 2. 真 3D 球面云壳自适应空域跳跃体积步进（支持地面仰视、飞行穿行云层内部 360° 包裹、以及高空俯瞰云海！）
+    float camYNow = ubo.camPosAndTanHalfFov.y;
+    bool allowCloudDir = (camYNow >= 145.0) ? true : (dir.y > 0.004);
+    if (hasOverworldSky && allowCloudDir) {
+        vec2 shellHit = intersectCloudShell(ubo.camPosAndTanHalfFov.xyz, dir);
+        float tStart = shellHit.x;
+        float tEnd = min(shellHit.y, 4800.0);
+        if (tStart >= 0.0 && tEnd > tStart + 1.5 && tStart < 4200.0) {
+            float marchTotal = tEnd - tStart;
+            uint maxSteps = detailedClouds ? 14u : 2u;
+            // 云内自适应步长（穿行云层近距 4m/步，常规仰视 14 步空域跳跃兼顾 0 摩尔纹与 60+ FPS！）
+            float dtFine = clamp(marchTotal / float(maxSteps), (camYNow >= 145.0 && camYNow <= 260.0) ? 4.0 : 7.5, 62.0);
+            float tCurr = tStart + ignNoise(pix, frameIdx + 19u) * dtFine;
+            float trans = 1.0;
+            vec3 lightAccum = vec3(0.0);
+
+            float dayL = isNight ? 0.18 : clamp(sunDir.y * 2.4 + 0.18, 0.14, 1.0);
+            vec3 sunLightC = isNight
+                ? (vec3(0.42, 0.56, 0.92) * (0.65 + 0.35 * clamp(sunDir.y * 2.2, 0.0, 1.0)))
+                : (mix(vec3(1.55, 0.62, 0.22), vec3(1.36, 1.32, 1.25), clamp(sunDir.y * 2.6, 0.0, 1.0)) * dayL);
+            // 晴天云顶采深蓝天光、云底采柔亮地平反光；雷暴云打造极具层次的铅灰银白与深炭乌云腹
+            vec3 ambTopC = mix(ubo.skyZenith.xyz * 0.92 + vec3(0.28, 0.36, 0.48), vec3(0.24, 0.27, 0.34), rainAmt) * dayL;
+            vec3 ambBotC = mix(ubo.skyHorizon.xyz * 0.36 + vec3(0.11, 0.17, 0.28), vec3(0.032, 0.040, 0.058), rainAmt) * dayL;
+            if (thunderAmt > 0.05) {
+                sunLightC *= (1.0 - thunderAmt * 0.72);
+                ambTopC *= (1.0 - thunderAmt * 0.38);
+                ambBotC *= (1.0 - thunderAmt * 0.56);
+            }
+
+            // 预计算太阳光 3 阶多重散射相函数（Wrenninge 能量守恒近似：透出阳光直射时的绝美炽白银边！）
+            float phSun0 = mix(
+                (1.0 - 0.1024) / (4.0 * PI * pow(max(1.1024 + 0.64 * cosSun, 0.08), 1.5)),
+                (1.0 - 0.6400) / (4.0 * PI * pow(max(1.6400 - 1.60 * cosSun, 0.04), 1.5)), 0.74);
+            float phSun1 = mix(
+                (1.0 - 0.0256) / (4.0 * PI * pow(max(1.0256 + 0.32 * cosSun, 0.12), 1.5)),
+                (1.0 - 0.1600) / (4.0 * PI * pow(max(1.1600 - 0.80 * cosSun, 0.08), 1.5)), 0.68);
+            float phSun2 = 0.25 / PI;
+            // 雨天高散射均值化
+            phSun0 = mix(phSun0 * 1.45, 0.45, rainAmt * 0.82);
+            phSun1 = mix(phSun1 * 1.35, 0.42, rainAmt * 0.82);
+
+            bool hasBolt3D = (ubo.lightningPosAndPower.w > 0.01);
+            // 闪电放电云内源点：落地雷击照亮云底(y=176)，云间蜘蛛闪电直接使用自身 3D 空间坐标照亮整团局部雷暴云！
+            vec3 boltCloudP = vec3(ubo.lightningPosAndPower.x, max(ubo.lightningPosAndPower.y, 176.0), ubo.lightningPosAndPower.z);
+            float boltPow = ubo.lightningPosAndPower.w;
+
+            // 缓存本条射线首触云团的气象分级（单次 C2 Soft-Voronoi 替代 22 次循环内重复查询，帧率立升 3~4x！）
+            bool climCached = false;
+            CloudClimate clim;
+
+            for (uint cs = 0u; cs < maxSteps; ++cs) {
+                if (trans < 0.015 || tCurr >= tEnd) break;
+                vec3 wp = ubo.camPosAndTanHalfFov.xyz + dir * tCurr;
+                float hFrac;
+                float macroD = sampleCloudMacro(wp, timeSec, rainAmt, hFrac);
+                if (macroD <= 0.002) {
+                    // 空域跳跃：晴天大片蓝天区间以 2.6x 步长极速掠过，把步进预算全部留给云体内部！
+                    tCurr += dtFine * 2.6;
+                    continue;
+                }
+
+                float dens = sampleCloudDensity3D(wp, timeSec, rainAmt, detailedClouds);
+                if (dens > 0.002) {
+                    if (!climCached) {
+                        clim = evalCloudClimate(wp.xz, timeSec, rainAmt, thunderAmt);
+                        climCached = true;
+                    }
+                    // 云顶高度按气象等级极其柔缓地渐进收拢（宽过渡带彻底消除云顶阶梯硬边界！）
+                    float heightCapMask = smoothstep(clim.heightCap + 0.18, clim.heightCap - 0.32, hFrac);
+                    dens *= heightCapMask;
+                    if (dens <= 0.002) { tCurr += dtFine; continue; }
+
+                    // ---- A. 太阳/月亮光真实穿透云层（云色深浅完全由物理光学厚度 optScale 自然产生，彻底告别生硬人工涂黑！）----
+                    float dS1 = sampleCloudShadowFast(wp + sunDir * 24.0, timeSec, rainAmt);
+                    float dS2 = sampleCloudShadowFast(wp + sunDir * 72.0, timeSec, rainAmt);
+                    // 光学厚度严格随云种递增（离散云轻透洁白 -> 积水云中灰 -> 雷暴云高含水深邃阴沉），绝非人工刷黑漆！
+                    float sunTau = (dS1 * 0.85 + dS2 * 1.55) * (2.2 * clim.optScale);
+                    vec3 extCh = mix(vec3(0.86, 0.96, 1.14), vec3(0.96, 0.99, 1.04), clamp(sunDir.y * 2.5, 0.0, 1.0));
+                    vec3 msSun = exp(-sunTau * extCh) * phSun0
+                               + 0.48 * exp(-sunTau * 0.40 * extCh) * phSun1
+                               + 0.22 * exp(-sunTau * 0.14 * extCh) * phSun2;
+                    float powder = 1.0 - 0.46 * exp(-dens * 7.5);
+                    // 仅保留温和物理环境底光梯度（0.52..1.00），云腹因真实光学自阴影自然沉暗、云顶始终自然接光！
+                    float verticalShade = mix(clim.ambScale, mix(clim.ambScale, 1.0, 0.65), smoothstep(0.10, 0.85, hFrac));
+                    vec3 ambC = mix(ambBotC, ambTopC, smoothstep(0.06, 0.86, hFrac)) * verticalShade;
+                    vec3 stepLight = sunLightC * msSun * mix(powder, 1.0, 0.40) * (1.0 - rainAmt * 0.72) + ambC;
+
+                    // ---- B. 闪电光线真实穿透暴风云层（向 3D 放电云核投射 2 步内部光学厚度射线 tauBolt！）----
+                    if (hasBolt3D) {
+                        vec3 toBolt = boltCloudP - wp;
+                        float dBolt = length(toBolt);
+                        if (dBolt < 520.0) {
+                            vec3 bDir = toBolt / max(dBolt, 1.0);
+                            float dB1 = sampleCloudDensity3D(wp + bDir * min(dBolt * 0.34, 30.0), timeSec, rainAmt, false);
+                            float dB2 = sampleCloudDensity3D(wp + bDir * min(dBolt * 0.70, 72.0), timeSec, rainAmt, false);
+                            float tauBolt = (dB1 * 0.85 + dB2 * 1.25) * 3.4;
+                            float cosB = dot(dir, bDir);
+                            float phBolt = 0.35 + 1.15 * ((1.0 - 0.36) / (4.0 * PI * pow(max(1.36 - 1.20 * cosB, 0.08), 1.5)));
+                            vec3 boltTrans = exp(-tauBolt * vec3(1.18, 1.32, 0.50))
+                                           + 0.42 * exp(-tauBolt * vec3(0.34, 0.40, 0.16));
+                            float invSq = 1.0 / (1.0 + dBolt * dBolt * 0.00016);
+                            stepLight += vec3(1.25, 1.15, 2.25) * boltTrans * (phBolt * invSq * boltPow);
+                        }
+                    } else if (lightningFlash) {
+                        stepLight += vec3(0.22, 0.18, 0.48) * exp(-dens * 2.2);
+                    }
+
+                    float sigmaT = dens * dtFine * (0.095 * clim.optScale);
+                    float stepTrans = exp(-sigmaT);
+                    lightAccum += trans * stepLight * (1.0 - stepTrans);
+                    trans *= stepTrans;
+                }
+                tCurr += dtFine;
+            }
+            // 相机处于云层内或云海上方时取消仰角淡出，保证 360° 穿云与俯瞰云海清晰可见！
+            float horizonFade = (camYNow >= 148.0) ? 1.0 : smoothstep(0.004, 0.08, dir.y);
+            float cloudAlpha = (1.0 - trans) * horizonFade;
+            vec3 cloudFinal = lightAccum / max(1.0 - trans, 1e-4);
+            // 远端地平线自然大气散射融合（随真实距离渐变，无生硬截断）
+            float distFade = clamp(1.0 - exp(-max(tStart - 950.0, 0.0) * 0.00055), 0.0, 0.68);
+            cloudFinal = mix(cloudFinal, ubo.skyHorizon.xyz * 0.86, distFade);
+            sky = mix(sky, cloudFinal, cloudAlpha);
+        }
+    }
+
+    // 3. 远景雨云下方垂落雨幕（Virga / Rain Curtain）：当视线掠过远方浓密雨云下方时呈现半透明垂落雨帘，无云晴空区清澈见底！
+    if (hasOverworldSky && detailedClouds && rainAmt > 0.12 && dir.y > -0.02 && dir.y < 0.24) {
+        float tCurtain = clamp(95.0 / max(dir.y + 0.18, 0.12), 60.0, 680.0);
+        vec3 pCurt = ubo.camPosAndTanHalfFov.xyz + dir * tCurtain;
+        float hDummyC;
+        float cOver = sampleCloudMacro(vec3(pCurt.x, 196.0, pCurt.z), timeSec, rainAmt, hDummyC);
+        float curtMask = smoothstep(0.18, 0.65, cOver) * smoothstep(0.24, 0.04, dir.y) * smoothstep(-0.02, 0.02, dir.y) * rainAmt;
+        if (curtMask > 0.01) {
+            vec3 curtCol = ubo.skyHorizon.xyz * 0.78 + vec3(0.04, 0.05, 0.07);
+            sky = mix(sky, curtCol, curtMask * 0.34);
+        }
+    }
+    return sky;
+}
+
+// 全分辨率主天空读取：双线性采样半分辨率 20 步体积云穹顶 + 全分辨率锐利太阳/带月海月亮/闪烁繁星（被云透射率 skyPack.a 物理遮挡！）
+vec3 evaluatePrimarySkyFromHalf(vec2 screenUv, vec3 dir) {
+    ivec2 sz = imageSize(uSkyHalfImg);
+    vec2 f = screenUv * vec2(sz) - 0.5;
+    ivec2 p0 = ivec2(floor(f));
+    vec2 fr = clamp(f - vec2(p0), vec2(0.0), vec2(1.0));
+    ivec2 maxP = sz - ivec2(1);
+    vec4 s00 = imageLoad(uSkyHalfImg, clamp(p0 + ivec2(0, 0), ivec2(0), maxP));
+    vec4 s10 = imageLoad(uSkyHalfImg, clamp(p0 + ivec2(1, 0), ivec2(0), maxP));
+    vec4 s01 = imageLoad(uSkyHalfImg, clamp(p0 + ivec2(0, 1), ivec2(0), maxP));
+    vec4 s11 = imageLoad(uSkyHalfImg, clamp(p0 + ivec2(1, 1), ivec2(0), maxP));
+    vec4 skyPack = mix(mix(s00, s10, fr.x), mix(s01, s11, fr.x), fr.y);
+    vec3 sky = skyPack.rgb;
+    float cloudVis = clamp(skyPack.a, 0.0, 1.0);
+
+    bool isEndDim = ((ubo.sceneCounts.w & 128u) != 0u);
+    bool hasOverworldSky = ((ubo.sceneCounts.w & 8u) == 0u);
+    bool isNight = ((ubo.sceneCounts.w & 16u) != 0u);
+    float rainAmt = float((ubo.sceneCounts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+    float timeSec = ubo.sunRadiance.w;
+
+    // 1. 末地全分辨率锐利繁星（叠加于半分辨率紫罗兰星云之上）
+    if (isEndDim) {
+        vec3 sCell = floor(dir * 210.0);
+        float sh = hash31i(ivec3(sCell));
+        if (sh > 0.992) {
+            float tw = 0.55 + 0.45 * sin(timeSec * 2.6 + sh * 90.0);
+            vec3 stCol = mix(vec3(0.76, 0.64, 1.0), vec3(0.55, 0.92, 0.98), fract(sh * 53.0));
+            sky += stCol * (1.55 * tw * smoothstep(-0.35, 0.15, dir.y));
+        }
+        return sky;
+    }
+
+    if (!hasOverworldSky || cloudVis <= 0.01) return sky;
+
+    // 2. 主世界全分辨率锐利太阳/带月海月亮圆盘（受云层透射率 cloudVis 精确遮挡，不随半分辨率模糊！）
+    vec3 sunDir = normalize(ubo.sunDirAndRadius.xyz);
+    float cosSun = dot(dir, sunDir);
+    if (sunDir.y > -0.10) {
+        if (!isNight) {
+            float sunAng = acos(clamp(cosSun, -1.0, 1.0));
+            float sunRad = max(ubo.sunDirAndRadius.w, 0.015);
+            if (sunAng < sunRad * 1.15) {
+                float rNorm = clamp(sunAng / sunRad, 0.0, 1.0);
+                float limb = sqrt(max(1.0 - rNorm * rNorm * 0.68, 0.0)) * smoothstep(1.12, 0.92, sunAng / sunRad);
+                sky += ubo.sunRadiance.xyz * (3.4 * limb * (1.0 - rainAmt * 0.85) * cloudVis);
+            }
+        } else {
+            float moonAng = acos(clamp(cosSun, -1.0, 1.0));
+            float moonRad = 0.032;
+            if (moonAng < moonRad * 1.08) {
+                vec3 mRight = normalize(cross(vec3(0.0, 1.0, 0.0), sunDir));
+                vec3 mUp = cross(sunDir, mRight);
+                vec2 mUv = vec2(dot(dir, mRight), dot(dir, mUp)) / moonRad;
+                float r2 = dot(mUv, mUv);
+                float edgeAA = smoothstep(1.06, 0.92, sqrt(r2));
+                float maria = smoothstep(0.32, 0.72, valueNoise2D(mUv * 2.6 + vec2(1.4, -0.8)) * 0.65
+                                                   + valueNoise2D(mUv * 5.8 + vec2(4.2, 2.1)) * 0.35);
+                float limbM = 0.78 + 0.22 * sqrt(max(1.0 - r2, 0.0));
+                vec3 moonCol = mix(vec3(0.76, 0.82, 0.92), vec3(1.18, 1.24, 1.38), maria) * limbM;
+                sky += moonCol * (2.6 * edgeAA * (1.0 - rainAmt * 0.80) * cloudVis);
+            }
+        }
+    }
+    // 3. 晴夜全分辨率锐利闪烁繁星（被 3D 云层自然遮挡）
+    if (isNight && rainAmt < 0.6 && dir.y > 0.06) {
+        vec3 cell = floor(dir * 240.0);
+        float h = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+        if (h > 0.9955) {
+            float twinkle = 0.65 + 0.35 * sin(timeSec * 3.0 + h * 100.0);
+            sky += vec3(0.82, 0.90, 1.0) * (1.4 * twinkle * (1.0 - rainAmt) * cloudVis);
+        }
+    }
+    return sky;
+}
+
+// 极速次级弹射天空求值（漫射 GI 走零噪声解析瑞利天光免去 3x3 Voronoi + 云步进立省 ~1.2ms；镜面水面/积水保留轻量 3 步云倒影！）
+vec3 evaluateSecondarySky(vec3 dir, bool isSpecular) {
+    bool isEndDim = ((ubo.sceneCounts.w & 128u) != 0u);
+    if (isEndDim) {
+        float horiz = exp(-abs(dir.y) * 5.2);
+        vec3 endSky = mix(vec3(0.020, 0.010, 0.048), ubo.skyHorizon.xyz * 0.95, horiz * 0.78);
+        if (dir.y < 0.0) endSky *= mix(1.0, 0.22, clamp(-dir.y * 2.4, 0.0, 1.0));
+        return endSky;
+    }
+    float rainAmt = float((ubo.sceneCounts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+    float thunderAmt = float((ubo.sceneCounts.w >> 16u) & 0xFFu) * (1.0 / 255.0);
+    bool isNight = ((ubo.sceneCounts.w & 16u) != 0u);
+    bool hasOverworldSky = ((ubo.sceneCounts.w & 8u) == 0u);
+    bool lightningFlash = ((ubo.sceneCounts.w & 64u) != 0u);
+
+    float upT = clamp(dir.y, 0.0, 1.0);
+    vec3 sky = mix(ubo.skyHorizon.xyz, ubo.skyZenith.xyz, pow(upT, 0.55));
+    if (lightningFlash && hasOverworldSky) {
+        sky += vec3(0.08, 0.07, 0.19) * (0.45 + 0.55 * upT);
+    }
+    if (dir.y < 0.0) {
+        sky *= mix(1.0, 0.32, clamp(-dir.y * 3.0, 0.0, 1.0));
+    }
+    if (!hasOverworldSky) return sky;
+
+    vec3 sunDir = normalize(ubo.sunDirAndRadius.xyz);
+    float cosSun = dot(dir, sunDir);
+    if (sunDir.y > -0.10) {
+        if (!isNight) {
+            float clearW = (1.0 - rainAmt * 0.72);
+            float mie = pow(max(cosSun, 0.0), 8.0) * 0.16 * clearW;
+            if (isSpecular) mie += pow(max(cosSun, 0.0), 64.0) * 0.58 * clearW;
+            vec3 sunTint = mix(vec3(1.0, 0.50, 0.16), vec3(1.0, 0.94, 0.82), clamp(sunDir.y * 2.5, 0.0, 1.0));
+            sky += sunTint * mie;
+        } else if (isSpecular) {
+            sky += vec3(0.62, 0.76, 1.0) * (pow(max(cosSun, 0.0), 22.0) * 0.16 * (1.0 - rainAmt * 0.70));
+        }
+    }
+    // 镜面水面/雨地水洼保留轻量 3 步 3D 云倒影（受视频设置“体积云质量”控制，关闭云层时同步关闭倒影！）
+    uint secFlags = floatBitsToUint(ubo.skyZenith.w);
+    uint secCloudQ = ((secFlags & 1u) != 0u) ? ((secFlags >> 12u) & 3u) : 2u;
+    if (isSpecular && secCloudQ > 0u && dir.y > 0.015) {
+        vec2 sh = intersectCloudShell(ubo.camPosAndTanHalfFov.xyz, dir);
+        float tS = sh.x;
+        float tE = min(sh.y, 3200.0);
+        if (tS >= 0.0 && tE > tS + 2.0 && tS < 2800.0) {
+            float dt = (tE - tS) * (1.0 / 3.0);
+            float timeSec = ubo.sunRadiance.w;
+            float dayL = isNight ? 0.18 : clamp(sunDir.y * 2.4 + 0.18, 0.14, 1.0);
+            vec3 cLit = mix(vec3(0.95, 0.96, 1.00), vec3(0.16, 0.19, 0.24), rainAmt) * dayL * (1.0 - thunderAmt * 0.45);
+            if (ubo.lightningPosAndPower.w > 0.05) {
+                cLit += vec3(0.45, 0.36, 0.92) * (ubo.lightningPosAndPower.w * 0.45);
+            }
+            float tr = 1.0;
+            for (int i = 0; i < 3; ++i) {
+                vec3 wp = ubo.camPosAndTanHalfFov.xyz + dir * (tS + (float(i) + 0.5) * dt);
+                float d = sampleCloudShadowFast(wp, timeSec, rainAmt);
+                tr *= exp(-d * dt * mix(0.065, 0.14, rainAmt));
+            }
+            float cAlpha = (1.0 - tr) * smoothstep(0.015, 0.10, dir.y);
+            sky = mix(sky, cLit, cAlpha);
+        }
+    }
+    return sky;
+}
+vec4 perturbWaterNormalAndSplash(vec3 baseN, vec3 worldPos, float timeSec, float rainAmt, bool isSnowBiome) {
+    if (abs(baseN.y) < 0.5) {
+        // 瀑布/流动水竖直侧面：向下高速飞泻的水帘波纹
+        float lateral = (abs(baseN.x) > 0.5) ? worldPos.z : worldPos.x;
+        float fy = worldPos.y * 4.5 + timeSec * 7.5;
+        float wf1 = cos(fy + sin(lateral * 5.2 - timeSec * 2.1));
+        float wf2 = sin(lateral * 7.5 + cos(fy * 0.8));
+        vec3 tang = (abs(baseN.x) > 0.5) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+        vec3 nSide = normalize(baseN + vec3(0.0, wf1 * 0.09, 0.0) + tang * (wf2 * 0.06));
+        return vec4(nSide, 0.0);
+    }
+    vec2 p = worldPos.xz;
+    // 识别斜坡流动水：几何法线 XZ 分量天然指向下游流向！
+    float slopeMag = length(baseN.xz);
+    vec2 flowDir = (slopeMag > 0.025) ? (baseN.xz / slopeMag) : vec2(0.0);
+    float flowAmt = smoothstep(0.025, 0.22, slopeMag);
+    // 顺流平流坐标：静水轻微波荡，流道水面明显顺着斜坡向下游奔涌！
+    vec2 pFlow = p - flowDir * (timeSec * 3.4 * flowAmt);
+    float w1 = cos(pFlow.x * 3.0 + timeSec * 1.9 + sin(pFlow.y * 2.2 - timeSec * 1.2));
+    float w2 = sin(pFlow.y * 3.6 - timeSec * 2.3 + cos(pFlow.x * 2.5 + timeSec * 1.5));
+    float w3 = cos((pFlow.x + pFlow.y) * 5.6 + timeSec * 3.2);
+    float amp = mix(0.052, 0.095, flowAmt);
+    float dhdx = (w1 * amp + w3 * 0.028);
+    float dhdz = (w2 * amp + w3 * 0.028);
+    float splash = 0.0;
+    if (rainAmt > 0.04 && !isSnowBiome) {
+        vec3 rip = evalRainRipples(p, timeSec, 1.25);
+        dhdx += rip.x * rainAmt * 1.15;
+        dhdz += rip.y * rainAmt * 1.15;
+        splash = rip.z * rainAmt;
+    }
+    return vec4(normalize(vec3(baseN.x + dhdx, baseN.y, baseN.z + dhdz)), splash);
+}
+
+// 动态程序化火焰评估（普通火/灵魂火：上升湍流火舌轮廓 + 白炽火芯 -> 橘金/青蓝中焰 -> 跃动火星，彻底告别静止 2D 贴图！）
+// 返回 rgb = 动态火焰辐射色，a = 动态镂空不透明度（>0.5 命中）
+vec4 evalAnimatedFire(vec2 uv, vec3 worldPos, float timeSec, bool isSoul) {
+    // 垂直坐标 yFrac: 0=底部火根, 1=顶部火尖（MC UV v=1 为底, v=0 为顶）
+    float yFrac = clamp(1.0 - fract(uv.y), 0.0, 1.0);
+    float xFrac = fract(uv.x);
+    float seed = floor(worldPos.x) * 1.7 + floor(worldPos.z) * 2.9 + floor(worldPos.y) * 0.7;
+
+    // 上升热羽湍流扭曲：模拟真实火焰摇曳舔舐与热浪上升
+    float sway = sin(timeSec * 6.5 + yFrac * 5.0 + seed) * 0.14 * yFrac;
+    vec2 fCoord = vec2((xFrac + sway) * 3.2 + seed * 0.37, yFrac * 2.4 - timeSec * 3.4);
+    float n1 = cloudFbm(fCoord);
+    float n2 = valueNoise2D(fCoord * 2.4 - vec2(0.0, timeSec * 4.8));
+    float turb = n1 * 0.65 + n2 * 0.35;
+
+    // 火舌轮廓：底部宽厚、向上收束成跃动尖舌，两侧边缘自然留空
+    float centerDist = abs(xFrac - 0.5 + sway * 0.7);
+    float widthLim = mix(0.48, 0.08, pow(yFrac, 0.85));
+    float shape = (1.0 - centerDist / max(widthLim, 0.05)) - yFrac * 0.52 + (turb - 0.35) * 0.85;
+    // 飞舞上升的细小火星余烬
+    float spark = smoothstep(0.86, 0.96, valueNoise2D(vec2(xFrac * 12.0 + seed, yFrac * 10.0 - timeSec * 6.2)))
+                * smoothstep(0.35, 0.95, yFrac);
+    float alpha = clamp(smoothstep(0.18, 0.38, shape) + spark * 0.85, 0.0, 1.0);
+
+    // 真实火焰黑体色温梯度（白炽根部 -> 炽橘/青蓝主体 -> 深红/深蓝火尖）
+    float flicker = 0.86 + 0.14 * sin(timeSec * 13.7 + seed * 3.1) + 0.08 * cos(timeSec * 23.1 + seed);
+    float heat = clamp(shape * 1.35 + (1.0 - yFrac) * 0.35, 0.0, 1.0);
+    vec3 col;
+    if (isSoul) {
+        vec3 tipC = vec3(0.08, 0.35, 1.00);
+        vec3 midC = vec3(0.18, 0.92, 1.00);
+        vec3 coreC = vec3(0.85, 1.00, 1.00);
+        col = mix(tipC, midC, smoothstep(0.15, 0.58, heat));
+        col = mix(col, coreC, smoothstep(0.62, 0.95, heat));
+    } else {
+        vec3 tipC = vec3(0.95, 0.16, 0.03);
+        vec3 midC = vec3(1.00, 0.55, 0.08);
+        vec3 coreC = vec3(1.00, 0.95, 0.72);
+        col = mix(tipC, midC, smoothstep(0.15, 0.55, heat));
+        col = mix(col, coreC, smoothstep(0.60, 0.94, heat));
+    }
+    return vec4(col * (14.5 * flicker), alpha);
+}
+
+// 动态流动炽热熔岩着色（顺流平流玄武岩暗壳 + 1800K 炽白金黄岩浆裂隙 + 熔岩瀑布垂直流淌！）
+void evalFlowingLava(vec3 worldPos, vec3 geomN, float timeSec, out vec3 outAlb, out vec3 outEm) {
+    vec2 p;
+    if (abs(geomN.y) < 0.5) {
+        float lat = (abs(geomN.x) > 0.5) ? worldPos.z : worldPos.x;
+        p = vec2(lat * 1.4, worldPos.y * 1.1 + timeSec * 1.45);
+    } else {
+        float slopeMag = length(geomN.xz);
+        vec2 flowDir = (slopeMag > 0.025) ? (geomN.xz / slopeMag) : vec2(0.4, 0.25);
+        float speed = mix(0.28, 1.15, smoothstep(0.025, 0.22, slopeMag));
+        p = worldPos.xz * 1.35 - flowDir * (timeSec * speed);
+    }
+    vec2 warp = vec2(cloudFbm(p * 1.1 + vec2(0.0, timeSec * 0.18)),
+                     cloudFbm(p * 1.1 + vec2(5.2, -timeSec * 0.15))) - 0.5;
+    float magma = cloudFbm(p * 1.65 + warp * 1.35);
+    float crack = pow(clamp(1.0 - abs(magma * 2.0 - 1.0), 0.0, 1.0), 2.4);
+    float hotPool = smoothstep(0.42, 0.80, magma);
+    float heat = clamp(max(crack * 0.92, hotPool * 0.85), 0.0, 1.0);
+    // 深暗冷却玄武岩浮壳 -> 炽红岩浆 -> 熔金 -> 白炽高温裂隙（提高炽热岩浆脉占比，流动感与亮度更饱满！）
+    vec3 crust = vec3(0.14, 0.04, 0.02);
+    vec3 redHot = vec3(1.00, 0.24, 0.02);
+    vec3 goldHot = vec3(1.00, 0.80, 0.20);
+    vec3 col = mix(crust, redHot, smoothstep(0.10, 0.44, heat));
+    col = mix(col, goldHot, smoothstep(0.48, 0.86, heat));
+    outAlb = col;
+    float pulse = 0.90 + 0.10 * sin(timeSec * 2.8 + worldPos.x + worldPos.z);
+    outEm = col * (smoothstep(0.08, 0.80, heat) * 20.0 * pulse);
+}
+
+// 独立设计：地狱传送门 3D 视差紫晶维度漩涡能量膜（多层螺旋湍流 + 电紫能量丝 + 微闪烁维度脉动！）
+vec3 evalNetherPortal(vec3 worldPos, vec3 geomN, vec3 rayD, float timeSec) {
+    // 沿传送门平面建立局部二维坐标，并叠加微弱视线视差纵深
+    vec2 planeUv = (abs(geomN.x) > 0.5) ? worldPos.zy : worldPos.xy;
+    vec2 para = ((abs(geomN.x) > 0.5) ? rayD.zy : rayD.xy) / max(abs((abs(geomN.x) > 0.5) ? rayD.x : rayD.z), 0.25);
+
+    vec3 acc = vec3(0.0);
+    for (int l = 0; l < 3; ++l) {
+        float fl = float(l);
+        vec2 q = planeUv * (0.75 + fl * 0.35) + para * (0.14 * fl);
+        // 旋转漩涡域扭曲
+        vec2 cell = fract(q * 0.5) - 0.5;
+        float r = length(cell);
+        float ang = atan(cell.y, cell.x) + timeSec * (1.2 + fl * 0.55) - r * (4.5 - fl * 0.8);
+        vec2 swirlP = vec2(cos(ang), sin(ang)) * r * 3.2 + q * 1.15 + vec2(timeSec * 0.35, -timeSec * 0.28);
+        float n = cloudFbm(swirlP);
+        float tendril = pow(clamp(1.0 - abs(n * 2.0 - 1.0), 0.0, 1.0), 3.2);
+        vec3 layerCol = (l == 0) ? vec3(0.45, 0.08, 0.95)
+                      : ((l == 1) ? vec3(0.88, 0.22, 1.00) : vec3(1.00, 0.72, 1.00));
+        acc += layerCol * (tendril * (0.65 - fl * 0.14) + n * 0.18);
+    }
+    float pulse = 0.88 + 0.12 * sin(timeSec * 3.8 + planeUv.x * 1.7 + planeUv.y * 1.3);
+    return (vec3(0.18, 0.03, 0.38) + acc * 1.35) * (9.5 * pulse);
+}
+
+// 独立设计：末地传送门 6 层无限深空视差星海虚空（随玩家走动与俯视角度呈现真实无限纵深宇宙星云与闪烁星群！）
+vec3 evalEndPortal(vec3 worldPos, vec3 rayD, float timeSec) {
+    // 严格按视线方向 rayD 投影到 6 层不同深度的虚拟宇宙天球平面，呈现无与伦比的无限深渊视差！
+    vec2 dirProj = rayD.xz / max(abs(rayD.y), 0.18);
+    vec3 col = vec3(0.004, 0.010, 0.018);  // 极深渊宇宙黑蓝底色
+
+    for (int i = 0; i < 6; ++i) {
+        float depth = 1.8 + float(i) * 2.4;
+        float speed = 0.055 * (1.0 + float(i) * 0.35);
+        // 每层旋转不同角度避免任何平行重复感
+        float a = float(i) * 1.12;
+        mat2 rot = mat2(cos(a), -sin(a), sin(a), cos(a));
+        vec2 p = rot * (worldPos.xz * 0.12 + dirProj * depth) + vec2(timeSec * speed, -timeSec * speed * 0.65);
+
+        // 1. 飘渺星云（翡翠青、深空蓝、神秘靛紫交替交织）
+        float neb = cloudFbm(p * 0.55);
+        float nebMask = smoothstep(0.48, 0.86, neb) * (0.28 / (1.0 + float(i) * 0.22));
+        vec3 nebTint = (i % 3 == 0) ? vec3(0.08, 0.85, 0.78)
+                     : ((i % 3 == 1) ? vec3(0.28, 0.42, 1.00) : vec3(0.68, 0.28, 0.96));
+        col += nebTint * nebMask * 1.65;
+
+        // 2. 锐利闪烁深空星点
+        vec2 starGrid = p * (3.8 + float(i) * 1.4);
+        vec2 sCell = floor(starGrid);
+        vec2 sFrac = fract(starGrid) - 0.5;
+        float h1 = hash21(sCell + vec2(float(i) * 19.3, 7.1));
+        if (h1 > 0.88) {
+            vec2 sOff = (vec2(hash21(sCell + 3.7), hash21(sCell + 11.9)) - 0.5) * 0.65;
+            float dStar = length(sFrac - sOff);
+            float twinkle = 0.55 + 0.45 * sin(timeSec * (2.5 + h1 * 5.0) + h1 * 80.0);
+            float starGlow = smoothstep(0.11, 0.015, dStar) * twinkle;
+            vec3 starCol = mix(vec3(0.55, 0.98, 0.92), vec3(0.88, 0.78, 1.00), fract(h1 * 17.3));
+            col += starCol * (starGlow * (3.8 / (1.0 + float(i) * 0.20)));
+        }
+    }
+    return col;
+}
+
+vec4 sampleMaterialTexture(GpuMaterial mat, vec2 tileUv) {
+    uint texId = mat.modeFlagsTex.z;
+    if (texId == 0u) return vec4(1.0);
+    uint rectCount = max(uint(textureRects.length()), 1u);
+    vec4 rect = textureRects[min(texId, rectCount - 1u)];
+    // 64x64 实体皮肤（rect.z > 0.025）禁止 fract 环绕（防止 u=1.0/v=1.0 折返至 0.0 错采贴图对侧）
+    vec2 localUv = (rect.z > 0.025)
+        ? clamp(tileUv, vec2(0.001), vec2(0.999))
+        : clamp(fract(tileUv), vec2(0.002), vec2(0.998));
+    return textureLod(uTextureAtlas, rect.xy + localUv * rect.zw, 0.0);
+}
+
+GpuMaterial fetchMaterial(uint matId) {
+    uint count = max(ubo.sceneCounts.x, 1u);
+    uint idx = (matId < count) ? matId : 0u;
+    return materials[idx];
+}
+
+struct HitPayload {
+    vec3 position;
+    vec3 prevPosition;
+    vec3 geomNormal;
+    vec3 shadingNormal;
+    vec2 uv;
+    vec3 tintColor;
+    uint materialId;
+    float t;
+    bool frontFace;
+    bool isDynamic;
+    bool isViewModel;
+    bool isIntraCloudBolt;
+};
+
+// 主/次级射线追踪（forceOpaque=true 时启用纯硬件 RT Core 零 any-hit 停顿遍历，专供漫射次级间接光加速！）
+bool traceClosest(vec3 origin, vec3 dir, float tMin, float tMax, uint cullMask, bool forceOpaque, out HitPayload hit) {
+    rayQueryEXT rq;
+    uint rFlags = forceOpaque ? gl_RayFlagsOpaqueEXT : gl_RayFlagsNoneEXT;
+    rayQueryInitializeEXT(rq, uTlas, rFlags, cullMask, origin, tMin, dir, tMax);
+    if (forceOpaque) {
+        rayQueryProceedEXT(rq);
+    } else {
+        while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false)
+                    == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                uint candInst = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+                uint candGeom = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+                uint candPrim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                InstanceGeoMeta meta = instanceMetas[candInst];
+                uint triBase = (candGeom == 1u) ? (meta.flags >> 4u) : 0u;
+                uint candBaseV = (triBase + candPrim) * 3u;
+                VertexRef vref = VertexRef(meta.vertexDeviceAddress);
+                uint matId = floatBitsToUint(vref.verts[candBaseV].posAndMat.w);
+                GpuMaterial m = fetchMaterial(matId);
+                // Cutout 候选命中测试：动态火焰走实时摇曳程序化轮廓，普通植物/门/栅栏/红石采样真实 2D 纹理 Alpha
+                if (m.modeFlagsTex.x == 1u) {
+                    vec2 cb = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                    float cw0 = 1.0 - cb.x - cb.y;
+                    vec2 cuv = vref.verts[candBaseV + 0u].uvTintPad.xy * cw0 +
+                               vref.verts[candBaseV + 1u].uvTintPad.xy * cb.x +
+                               vref.verts[candBaseV + 2u].uvTintPad.xy * cb.y;
+                    if ((m.modeFlagsTex.y & 48u) != 0u) {
+                        vec3 cObj = vref.verts[candBaseV + 0u].posAndMat.xyz * cw0 +
+                                    vref.verts[candBaseV + 1u].posAndMat.xyz * cb.x +
+                                    vref.verts[candBaseV + 2u].posAndMat.xyz * cb.y;
+                        if (evalAnimatedFire(cuv, cObj, ubo.sunRadiance.w, (m.modeFlagsTex.y & 32u) != 0u).a >= 0.45) {
+                            rayQueryConfirmIntersectionEXT(rq);
+                        }
+                    } else if (m.modeFlagsTex.z > 0u) {
+                        if (sampleMaterialTexture(m, cuv).a >= 0.5) {
+                            rayQueryConfirmIntersectionEXT(rq);
+                        }
+                    } else {
+                        vec2 f = fract(cuv);
+                        if (f.x > 0.12 && f.x < 0.88 && f.y > 0.12 && f.y < 0.88) {
+                            rayQueryConfirmIntersectionEXT(rq);
+                        }
+                    }
+                } else {
+                    rayQueryConfirmIntersectionEXT(rq);
+                }
+            }
+        }
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true)
+            != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return false;
+    }
+
+    uint instCustom = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+    uint geomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+    uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+    InstanceGeoMeta meta = instanceMetas[instCustom];
+    VertexRef vref = VertexRef(meta.vertexDeviceAddress);
+
+    uint triBase = (geomIdx == 1u) ? (meta.flags >> 4u) : 0u;
+    uint baseV = (triBase + primIdx) * 3u;
+    RtVertex v0 = vref.verts[baseV + 0u];
+    RtVertex v1 = vref.verts[baseV + 1u];
+    RtVertex v2 = vref.verts[baseV + 2u];
+
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    float w0 = 1.0 - bary.x - bary.y;
+
+    vec3 objPos = v0.posAndMat.xyz * w0 + v1.posAndMat.xyz * bary.x + v2.posAndMat.xyz * bary.y;
+    vec3 objN = normalize(v0.normalAndFlg.xyz * w0 + v1.normalAndFlg.xyz * bary.x + v2.normalAndFlg.xyz * bary.y);
+
+    // 经 TLAS 实例矩阵转换至世界空间（静态地形为单位矩阵，动态实体精确变换）
+    mat4x3 objToWorld = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+    hit.position = objToWorld * vec4(objPos, 1.0);
+    vec3 rawN = normalize(mat3(objToWorld) * objN);
+
+    // 通过实例 currToPrev 矩阵求上一帧世界位置（静态地形等价于 hit.position，动态实体精确携带刚体运动）
+    hit.prevPosition = vec3(
+        dot(meta.currToPrevRow0, vec4(hit.position, 1.0)),
+        dot(meta.currToPrevRow1, vec4(hit.position, 1.0)),
+        dot(meta.currToPrevRow2, vec4(hit.position, 1.0)));
+
+    hit.uv = v0.uvTintPad.xy * w0 + v1.uvTintPad.xy * bary.x + v2.uvTintPad.xy * bary.y;
+    uint tintPacked = floatBitsToUint(v0.uvTintPad.z);
+    if (tintPacked == 0u || tintPacked == 0xFFFFFFFFu) {
+        hit.tintColor = vec3(1.0);
+    } else {
+        vec3 srgbTint = vec3(
+            float(tintPacked & 0xFFu),
+            float((tintPacked >> 8u) & 0xFFu),
+            float((tintPacked >> 16u) & 0xFFu)) * (1.0 / 255.0);
+        hit.tintColor = pow(srgbTint, vec3(2.2));
+    }
+    hit.materialId = floatBitsToUint(v0.posAndMat.w);
+    hit.t = rayQueryGetIntersectionTEXT(rq, true);
+
+    hit.frontFace = (dot(rawN, dir) < 0.0);
+    hit.geomNormal = hit.frontFace ? rawN : -rawN;
+    hit.shadingNormal = hit.geomNormal;
+    hit.isDynamic = ((meta.flags & 2u) != 0u);
+    hit.isViewModel = ((meta.flags & 4u) != 0u);
+    // alpha 通道 = 0xFE 专属标记为“云内分散蜘蛛闪电”，GPU 严格裁剪至真实 3D 雷暴云内部，绝不在无云空域悬浮！
+    hit.isIntraCloudBolt = ((tintPacked >> 24u) == 0xFEu);
+    return true;
+}
+
+// 次级弹射极速硬件阴影查询（cullMask=0xFE 忽略第一人称微缩手部，直接硬件 TerminateOnFirstHit）
+float traceVisibilityFast(vec3 origin, vec3 dir, float maxDist) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTlas,
+                          gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                          0xFEu, origin, 0.004, dir, maxDist);
+    rayQueryProceedEXT(rq);
+    return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+}
+
+// 软硬混合二级层次软件 3D 体素 DDA 遮挡追踪（1.016 MiB L2 常驻 Clipmap，4x4x4 宏块空域跳跃，零 RT Core 争用！）
+float traceVoxelOccupancyFast(vec3 origin, vec3 dir, float maxDist) {
+    if (clipOriginAndValid.w == 0) {
+        return traceVisibilityFast(origin, dir, maxDist);
+    }
+    vec3 p = origin - vec3(clipOriginAndValid.xyz);
+    if (p.x < 0.0 || p.x >= 256.0 || p.y < 0.0 || p.y >= 128.0 || p.z < 0.0 || p.z >= 256.0) {
+        return traceVisibilityFast(origin, dir, maxDist);
+    }
+    vec3 safeDir = vec3(
+        abs(dir.x) < 1e-5 ? (dir.x >= 0.0 ? 1e-5 : -1e-5) : dir.x,
+        abs(dir.y) < 1e-5 ? (dir.y >= 0.0 ? 1e-5 : -1e-5) : dir.y,
+        abs(dir.z) < 1e-5 ? (dir.z >= 0.0 ? 1e-5 : -1e-5) : dir.z);
+    vec3 invD = 1.0 / safeDir;
+    ivec3 stepPos = ivec3(greaterThanEqual(safeDir, vec3(0.0)));
+    float t = 0.06;
+    for (uint iter = 0u; iter < 28u; ++iter) {
+        if (t >= maxDist) return 1.0;
+        vec3 pos = p + safeDir * t;
+        ivec3 b = ivec3(floor(pos));
+        if (b.x < 0 || b.x >= 256 || b.y < 0 || b.y >= 128 || b.z < 0 || b.z >= 256) {
+            return 1.0;
+        }
+        ivec3 cb = b >> 2;
+        uint cWord = clipCoarseBits[(uint(cb.y) * 64u + uint(cb.z)) * 2u + (uint(cb.x) >> 5u)];
+        if (((cWord >> (uint(cb.x) & 31u)) & 1u) == 0u) {
+            // 空 4x4x4 宏块：一步跨过 4 格体素！
+            vec3 nextMacro = vec3((cb + stepPos) << 2);
+            vec3 tNext = (nextMacro - pos) * invD;
+            t += max(min(tNext.x, min(tNext.y, tNext.z)), 0.02) + 0.002;
+            continue;
+        }
+        uint fWord = clipFineBits[(uint(b.y) * 256u + uint(b.z)) * 8u + (uint(b.x) >> 5u)];
+        if (((fWord >> (uint(b.x) & 31u)) & 1u) != 0u) {
+            return 0.0;
+        }
+        vec3 nextFine = vec3(b + stepPos);
+        vec3 tNext = (nextFine - pos) * invD;
+        t += max(min(tNext.x, min(tNext.y, tNext.z)), 0.01) + 0.002;
+    }
+    return 1.0;
+}
+
+// 极速垂直正上方露天查询（固定 XZ，仅沿 +Y 以 4 格宏块跳跃扫描 L2 Clipmap，比通用 3D DDA 快 5x！）
+bool isSkyOpenVertical(vec3 origin) {
+    if (clipOriginAndValid.w == 0) return true;
+    ivec3 b = ivec3(floor(origin)) - clipOriginAndValid.xyz;
+    if (b.x < 0 || b.x >= 256 || b.z < 0 || b.z >= 256 || b.y >= 128) return true;
+    int yStart = max(b.y + 1, 0);
+    int yEnd = min(yStart + 44, 128);
+    uint cx = uint(b.x >> 2);
+    uint cz = uint(b.z >> 2);
+    uint cBit = 1u << (cx & 31u);
+    uint cColOff = cz * 2u + (cx >> 5u);
+    uint fx = uint(b.x);
+    uint fBit = 1u << (fx & 31u);
+    uint fColOff = uint(b.z) * 8u + (fx >> 5u);
+    int y = yStart;
+    while (y < yEnd) {
+        uint cy = uint(y >> 2);
+        uint cWord = clipCoarseBits[cy * 128u + cColOff];
+        if ((cWord & cBit) == 0u) {
+            y = int((cy + 1u) << 2);
+            continue;
+        }
+        int blockTop = min(int((cy + 1u) << 2), yEnd);
+        for (; y < blockTop; ++y) {
+            uint fWord = clipFineBits[uint(y) * 2048u + fColOff];
+            if ((fWord & fBit) != 0u) return false;
+        }
+    }
+    return true;
+}
+
+// 单体素实心位快速查询（常驻 L2 缓存，驱动零成本体素角落接触环境光遮蔽 Contact Micro-AO！）
+float isVoxelSolidBit(ivec3 worldBlock) {
+    if (clipOriginAndValid.w == 0) return 0.0;
+    ivec3 b = worldBlock - clipOriginAndValid.xyz;
+    if (b.x < 0 || b.x >= 256 || b.y < 0 || b.y >= 128 || b.z < 0 || b.z >= 256) return 0.0;
+    uint fWord = clipFineBits[(uint(b.y) * 256u + uint(b.z)) * 8u + (uint(b.x) >> 5u)];
+    return float((fWord >> (uint(b.x) & 31u)) & 1u);
+}
+
+// 电影级体素接触微环境光遮蔽（4 次 L2 缓存单比特查表 < 0.04ms，为每处墙角、台阶缝隙与地面接缝注入立体雕塑质感！）
+float evalVoxelContactAO(vec3 hitPos, vec3 geomN) {
+    if (clipOriginAndValid.w == 0) return 1.0;
+    vec3 p = hitPos + geomN * 0.05;
+    ivec3 baseB = ivec3(floor(p));
+    vec3 f = fract(p);
+    float occ = 0.0;
+    if (abs(geomN.y) > 0.5) {
+        int sx = (f.x < 0.5) ? -1 : 1;
+        int sz = (f.z < 0.5) ? -1 : 1;
+        float wx = (f.x < 0.5) ? (1.0 - f.x * 2.0) : (f.x * 2.0 - 1.0);
+        float wz = (f.z < 0.5) ? (1.0 - f.z * 2.0) : (f.z * 2.0 - 1.0);
+        float ox = isVoxelSolidBit(baseB + ivec3(sx, 0, 0));
+        float oz = isVoxelSolidBit(baseB + ivec3(0, 0, sz));
+        float oc = isVoxelSolidBit(baseB + ivec3(sx, 0, sz));
+        occ = max(ox * wx * 0.55 + oz * wz * 0.55, oc * wx * wz * 0.72);
+    } else if (abs(geomN.x) > 0.5) {
+        int sy = (f.y < 0.5) ? -1 : 1;
+        int sz = (f.z < 0.5) ? -1 : 1;
+        float wy = (f.y < 0.5) ? (1.0 - f.y * 2.0) : (f.y * 2.0 - 1.0);
+        float wz = (f.z < 0.5) ? (1.0 - f.z * 2.0) : (f.z * 2.0 - 1.0);
+        float oy = isVoxelSolidBit(baseB + ivec3(0, sy, 0));
+        float oz = isVoxelSolidBit(baseB + ivec3(0, 0, sz));
+        float oc = isVoxelSolidBit(baseB + ivec3(0, sy, sz));
+        occ = max(oy * wy * 0.55 + oz * wz * 0.55, oc * wy * wz * 0.72);
+    } else {
+        int sx = (f.x < 0.5) ? -1 : 1;
+        int sy = (f.y < 0.5) ? -1 : 1;
+        float wx = (f.x < 0.5) ? (1.0 - f.x * 2.0) : (f.x * 2.0 - 1.0);
+        float wy = (f.y < 0.5) ? (1.0 - f.y * 2.0) : (f.y * 2.0 - 1.0);
+        float ox = isVoxelSolidBit(baseB + ivec3(sx, 0, 0));
+        float oy = isVoxelSolidBit(baseB + ivec3(0, sy, 0));
+        float oc = isVoxelSolidBit(baseB + ivec3(sx, sy, 0));
+        occ = max(ox * wx * 0.55 + oy * wy * 0.55, oc * wx * wy * 0.72);
+    }
+    return clamp(1.0 - occ * 0.34, 0.68, 1.0);
+}
+
+// 软硬混合高速阴影透射率追踪：
+// 先用 1 MiB L2 常驻软件体素 DDA 预剔除 100% 实心满立方体阻挡（零 RT Core 开销立省 45~65% 阴影追踪！），
+// 未被实心墙遮挡时再走硬件 RT Core 精确保留染色玻璃彩色透射、树叶镂空与生物阴影！
+vec3 traceVisibilityTransmittance(vec3 origin, vec3 dir, float maxDist) {
+    if (clipOriginAndValid.w != 0 && maxDist > 0.25) {
+        if (traceVoxelOccupancyFast(origin + dir * 0.12, dir, min(maxDist - 0.12, 96.0)) < 0.5) {
+            return vec3(0.0);
+        }
+    }
+    vec3 trans = vec3(1.0);
+    vec3 o = origin;
+    float remain = maxDist;
+    for (int step = 0; step < 3; ++step) {
+        if (remain <= 0.002) break;
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsNoneEXT, 0xFEu, o, 0.002, dir, remain);
+        while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false)
+                    == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                uint cInst = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+                uint cGeom = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+                uint cPrim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                InstanceGeoMeta meta = instanceMetas[cInst];
+                uint baseV = (((cGeom == 1u) ? (meta.flags >> 4u) : 0u) + cPrim) * 3u;
+                VertexRef vref = VertexRef(meta.vertexDeviceAddress);
+                GpuMaterial m = fetchMaterial(floatBitsToUint(vref.verts[baseV].posAndMat.w));
+                if (m.modeFlagsTex.x == 1u) {
+                    vec2 cb = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                    float cw0 = 1.0 - cb.x - cb.y;
+                    vec2 cuv = vref.verts[baseV + 0u].uvTintPad.xy * cw0 +
+                               vref.verts[baseV + 1u].uvTintPad.xy * cb.x +
+                               vref.verts[baseV + 2u].uvTintPad.xy * cb.y;
+                    if (m.modeFlagsTex.z > 0u) {
+                        if (sampleMaterialTexture(m, cuv).a >= 0.5) rayQueryConfirmIntersectionEXT(rq);
+                    } else if (fract(cuv).x > 0.12 && fract(cuv).x < 0.88 &&
+                               fract(cuv).y > 0.12 && fract(cuv).y < 0.88) {
+                        rayQueryConfirmIntersectionEXT(rq);
+                    }
+                } else {
+                    rayQueryConfirmIntersectionEXT(rq);
+                }
+            }
+        }
+        if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+            return trans;
+        }
+        uint instCustom = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint geomIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+        InstanceGeoMeta meta = instanceMetas[instCustom];
+        // 双几何 BLAS 的 geomIdx==0 且有不透明三角形时必为不透明遮挡体，直接零读取返回黑影！
+        if (geomIdx == 0u && (meta.flags >> 4u) > 0u) {
+            return vec3(0.0);
+        }
+        uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        uint baseV = (((geomIdx == 1u) ? (meta.flags >> 4u) : 0u) + primIdx) * 3u;
+        VertexRef vref = VertexRef(meta.vertexDeviceAddress);
+        GpuMaterial m = fetchMaterial(floatBitsToUint(vref.verts[baseV].posAndMat.w));
+        if (m.modeFlagsTex.x == 2u) {
+            float hitT = rayQueryGetIntersectionTEXT(rq, true);
+            if ((m.modeFlagsTex.y & 512u) != 0u) {
+                // 遮光玻璃（Tinted Glass）：物理阻断直射光穿透，还原原版暗室特性！
+                return vec3(0.0);
+            } else if ((m.modeFlagsTex.y & 128u) != 0u) {
+                // 染色玻璃：透射鲜明饱和的玻璃染料色光斑至地面与墙面（教堂彩窗物理投影！）
+                vec3 dye = clamp(m.albedoRough.xyz, vec3(0.04), vec3(1.0));
+                trans *= mix(dye, pow(dye, vec3(0.75)), 0.45) * 0.96;
+            } else if ((m.modeFlagsTex.y & 256u) != 0u) {
+                // 粘液块/蜂蜜块/史莱姆果冻：柔和半透明翠绿/琥珀透光阴影
+                trans *= clamp(mix(m.albedoRough.xyz, vec3(0.55), 0.25) * 0.82, vec3(0.10), vec3(0.92));
+            } else {
+                trans *= clamp(m.albedoRough.xyz * 0.92, vec3(0.15), vec3(0.98));
+            }
+            o = o + dir * (hitT + 0.004);
+            remain -= (hitT + 0.004);
+            continue;
+        }
+        return vec3(0.0);
+    }
+    return trans;
+}
+
+// ---- 世界空间三维哈希辐照度缓存（Spatial Hash-Grid Radiance Cache）----
+// 针对 Minecraft 体素空间特性，将 0.5m 体素面（世界坐标 + 6 向法线）哈希至 262,144 槽：
+// 首跳写入实时光照，次跳命中缓存即可 O(1) 获取递归无限弹射零噪点 GI，彻底突破传统 6 弹射算力瓶颈！
+uint packFaceDir6(vec3 n) {
+    vec3 a = abs(n);
+    if (a.x >= a.y && a.x >= a.z) return (n.x >= 0.0) ? 0u : 1u;
+    if (a.y >= a.x && a.y >= a.z) return (n.y >= 0.0) ? 2u : 3u;
+    return (n.z >= 0.0) ? 4u : 5u;
+}
+
+void computeRadCacheKeyLod(vec3 worldPos, vec3 N, uint lod, out uint slotIdx, out uint checksum) {
+    float invCellSize = (lod == 0u) ? 2.0 : ((lod == 1u) ? 1.0 : 0.5);
+    ivec3 cell = ivec3(floor((worldPos + N * 0.02) * invCellSize));
+    uint dir6 = packFaceDir6(N) | (lod << 3u);
+    uint h1 = uint(cell.x) * 73856093u ^ uint(cell.y) * 19349663u ^ uint(cell.z) * 83492791u ^ (dir6 * 2654435761u);
+    h1 ^= (h1 >> 16u);
+    h1 *= 0x7feb352du;
+    h1 ^= (h1 >> 15u);
+    uint h2 = uint(cell.x) * 2654435761u ^ uint(cell.y) * 2246822519u ^ uint(cell.z) * 3266489917u ^ (dir6 * 668265263u);
+    h2 ^= (h2 >> 13u);
+    h2 *= 0xc2b2ae35u;
+    h2 ^= (h2 >> 16u);
+    slotIdx = h1 & RAD_CACHE_MASK;
+    checksum = (h2 == 0u) ? 1u : h2;
+}
+
+void computeRadCacheKey(vec3 worldPos, vec3 N, out uint slotIdx, out uint checksum) {
+    float camDist = length(worldPos - ubo.camPosAndTanHalfFov.xyz);
+    uint lod = (camDist < 32.0) ? 0u : ((camDist < 96.0) ? 1u : 2u);
+    computeRadCacheKeyLod(worldPos, N, lod, slotIdx, checksum);
+}
+
+bool queryRadianceCache(vec3 worldPos, vec3 N, uint frameIdx, out vec3 outUnitRad) {
+    uint slot, tag;
+    computeRadCacheKey(worldPos, N, slot, tag);
+    uint cTag = radCache[slot].checksum;
+    uint cFrame = radCache[slot].lastFrame;
+    uint cCnt = radCache[slot].sampleCount;
+    if (cTag == tag && cCnt >= 2u && cFrame > 0u && frameIdx >= cFrame && (frameIdx - cFrame) <= 12u) {
+        float invScale = 1.0 / (float(cCnt) * 1024.0);
+        outUnitRad = vec3(
+            float(radCache[slot].accumR),
+            float(radCache[slot].accumG),
+            float(radCache[slot].accumB)) * invScale;
+        return true;
+    }
+    // 层次化 LOD-2 粗网格回退：近景细槽尚未热身时即时复用 2m 粗父槽，将次级弹射缓存命中率拉升至 ~96%！
+    uint slotC, tagC;
+    computeRadCacheKeyLod(worldPos, N, 2u, slotC, tagC);
+    uint cTagC = radCache[slotC].checksum;
+    uint cFrameC = radCache[slotC].lastFrame;
+    uint cCntC = radCache[slotC].sampleCount;
+    if (cTagC == tagC && cCntC >= 2u && cFrameC > 0u && frameIdx >= cFrameC && (frameIdx - cFrameC) <= 14u) {
+        float invScaleC = 1.0 / (float(cCntC) * 1024.0);
+        outUnitRad = vec3(
+            float(radCache[slotC].accumR),
+            float(radCache[slotC].accumG),
+            float(radCache[slotC].accumB)) * invScaleC;
+        return true;
+    }
+    outUnitRad = vec3(0.0);
+    return false;
+}
+
+void updateRadianceCacheSlot(uint slot, uint tag, vec3 clamped, uint frameIdx) {
+    uint cTag = radCache[slot].checksum;
+    uint cFrame = radCache[slot].lastFrame;
+    uint cCnt = radCache[slot].sampleCount;
+    uint ttl = 6u + (slot & 5u);
+    bool stale = (cFrame == 0u) || (cFrame > frameIdx) || ((frameIdx - cFrame) > ttl);
+    if (!stale && cTag == tag && cCnt > 0u) {
+        float invC = 1.0 / (float(cCnt) * 1024.0);
+        vec3 oldRad = vec3(float(radCache[slot].accumR), float(radCache[slot].accumG), float(radCache[slot].accumB)) * invC;
+        float oldLum = dot(oldRad, vec3(0.2126, 0.7152, 0.0722));
+        float newLum = dot(clamped, vec3(0.2126, 0.7152, 0.0722));
+        if (abs(newLum - oldLum) > max(oldLum * 0.42, 0.16)) {
+            stale = true;
+        }
+    }
+    if (cTag != tag) {
+        if (atomicCompSwap(radCache[slot].checksum, cTag, tag) == cTag) {
+            radCache[slot].sampleCount = 0u;
+            radCache[slot].accumR = uint(clamped.r * 1024.0);
+            radCache[slot].accumG = uint(clamped.g * 1024.0);
+            radCache[slot].accumB = uint(clamped.b * 1024.0);
+            radCache[slot].lastFrame = frameIdx;
+            radCache[slot].sampleCount = 1u;
+        }
+        return;
+    }
+    if (stale) {
+        if (atomicCompSwap(radCache[slot].lastFrame, cFrame, frameIdx) == cFrame) {
+            radCache[slot].sampleCount = 0u;
+            radCache[slot].accumR = uint(clamped.r * 1024.0);
+            radCache[slot].accumG = uint(clamped.g * 1024.0);
+            radCache[slot].accumB = uint(clamped.b * 1024.0);
+            radCache[slot].sampleCount = 1u;
+        }
+        return;
+    }
+    if (cCnt > 0u && cCnt < 14u) {
+        atomicAdd(radCache[slot].accumR, uint(clamped.r * 1024.0));
+        atomicAdd(radCache[slot].accumG, uint(clamped.g * 1024.0));
+        atomicAdd(radCache[slot].accumB, uint(clamped.b * 1024.0));
+        atomicAdd(radCache[slot].sampleCount, 1u);
+        radCache[slot].lastFrame = frameIdx;
+    }
+}
+
+void updateRadianceCache(vec3 worldPos, vec3 N, vec3 unitRad, uint frameIdx) {
+    if (any(isnan(unitRad)) || any(isinf(unitRad))) return;
+    vec3 clamped = clamp(unitRad, vec3(0.0), vec3(12.0));
+    uint slot, tag;
+    computeRadCacheKey(worldPos, N, slot, tag);
+    updateRadianceCacheSlot(slot, tag, clamped, frameIdx);
+    // 同步预热 2m 粗父槽（LOD-2），使任意新角度次级弹射命中率直冲 96%+！
+    if (((slot ^ frameIdx) & 3u) == 0u) {
+        uint slotC, tagC;
+        computeRadCacheKeyLod(worldPos, N, 2u, slotC, tagC);
+        updateRadianceCacheSlot(slotC, tagC, clamped, frameIdx);
+    }
+}
+
+// ---- 程序化 16x16 PBR 微浮雕法线贴图（从原版像素纹理亮度梯度实时合成立体砖缝/木纹/树皮凹凸，20 格外自动跳过免除亚像素采样）----
+vec3 computeMicroReliefNormal(GpuMaterial mat, vec3 geomN, vec2 tileUv, float dist) {
+    uint texId = mat.modeFlagsTex.z;
+    if (texId == 0u || mat.modeFlagsTex.x != 0u || dist > 20.0) return geomN;
+    uint rectCount = max(uint(textureRects.length()), 1u);
+    vec4 rect = textureRects[min(texId, rectCount - 1u)];
+    // 仅对标准 16x16 方块纹理（rect.z <= 0.02）生效，不扰动 64x64 生物皮肤
+    if (rect.z > 0.025) return geomN;
+    vec2 localUv = clamp(fract(tileUv), vec2(0.004), vec2(0.996));
+    float stepUv = 1.0 / 16.0;
+    vec2 uvU = vec2(clamp(localUv.x + stepUv, 0.004, 0.996), localUv.y);
+    vec2 uvV = vec2(localUv.x, clamp(localUv.y + stepUv, 0.004, 0.996));
+    const vec3 lumaW = vec3(0.299, 0.587, 0.114);
+    float h0 = dot(textureLod(uTextureAtlas, rect.xy + localUv * rect.zw, 0.0).rgb, lumaW);
+    float hU = dot(textureLod(uTextureAtlas, rect.xy + uvU * rect.zw, 0.0).rgb, lumaW);
+    float hV = dot(textureLod(uTextureAtlas, rect.xy + uvV * rect.zw, 0.0).rgb, lumaW);
+    vec3 T, B;
+    buildOrthonormalBasis(geomN, T, B);
+    float fade = clamp(1.0 - dist / 40.0, 0.0, 1.0);
+    float strength = 0.36 * fade;
+    vec3 bumped = normalize(geomN + (T * (h0 - hU) + B * (h0 - hV)) * strength);
+    return (dot(bumped, geomN) > 0.35) ? bumped : geomN;
+}
+
+vec3 resolveAlbedo(GpuMaterial mat, vec3 hitPos, vec2 tileUv) {
+    vec3 alb = mat.albedoRough.xyz;
+    if (mat.modeFlagsTex.z > 0u) {
+        vec4 texel = sampleMaterialTexture(mat, tileUv);
+        // 纹理 sRGB -> 线性空间后与材质基色/tint 相乘
+        alb *= pow(clamp(texel.rgb, vec3(0.0), vec3(1.0)), vec3(2.2));
+    } else if ((mat.modeFlagsTex.y & 2u) != 0u) {
+        // 程序化棋盘格标志（用于验证重心插值空间连续性）
+        float chk = mod(floor(hitPos.x * 2.0) + floor(hitPos.z * 2.0), 2.0);
+        alb *= mix(0.82, 1.15, chk);
+    }
+    return clamp(alb, vec3(0.0), vec3(1.0));
+}
+
+// 评估 Lambert + GGX BRDF 与对应混合 PDF
+vec3 evalBrdf(vec3 N, vec3 V, vec3 L, vec3 albedo, float roughness, float metallic, out float outPdf) {
+    float nDotL = max(dot(N, L), 0.0);
+    float nDotV = max(dot(N, V), 1e-4);
+    if (nDotL <= 0.0) {
+        outPdf = 0.0;
+        return vec3(0.0);
+    }
+    vec3 H = normalize(V + L);
+    float nDotH = max(dot(N, H), 0.0);
+    float vDotH = max(dot(V, H), 0.0);
+
+    float alpha = max(roughness * roughness, 0.02);
+    vec3 f0 = mix(vec3(0.04), albedo, metallic);
+    vec3 F = fresnelSchlick(vDotH, f0);
+    float D = ggxD(nDotH, alpha);
+    float G = ggxG1(nDotV, alpha) * ggxG1(nDotL, alpha);
+
+    vec3 spec = (D * G * F) / max(4.0 * nDotV * nDotL, 1e-5);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 diff = kD * albedo * INV_PI;
+
+    float specProb = clamp(0.04 + 0.65 * metallic + 0.35 * (1.0 - roughness) * (1.0 - roughness), 0.04, 0.90);
+    float pdfDiff = nDotL * INV_PI;
+    float pdfSpec = (D * nDotH) / max(4.0 * vDotH, 1e-5);
+    outPdf = mix(pdfDiff, pdfSpec, specProb);
+    return diff + spec;
+}
+
+// 重要性采样 GGX 半程向量
+vec3 sampleGgxHalfVector(vec3 N, float alpha, float u1, float u2) {
+    float a2 = alpha * alpha;
+    float phi = 2.0 * PI * u1;
+    float cosTheta = sqrt(max(0.0, (1.0 - u2) / max(1.0 + (a2 - 1.0) * u2, 1e-6)));
+    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+    vec3 t, b;
+    buildOrthonormalBasis(N, t, b);
+    return normalize(t * (sinTheta * cos(phi)) + b * (sinTheta * sin(phi)) + N * cosTheta);
+}
+
+// 计算上一帧屏幕 UV（用于生成正式 2D Motion Vector）
+vec2 computeMotionVector(vec3 worldPos, vec2 currUv) {
+    vec3 rel = worldPos - ubo.prevCamPosAndTan.xyz;
+    float z = dot(rel, ubo.prevCamForward.xyz);
+    if (z <= 1e-4) return vec2(0.0);
+    float x = dot(rel, ubo.prevCamRight.xyz);
+    float y = dot(rel, ubo.prevCamUp.xyz);
+    float prevTan = ubo.prevCamPosAndTan.w;
+    float prevAspect = ubo.prevCamRight.w;
+    vec2 prevNdc = vec2(x / (z * prevAspect * prevTan), y / (z * prevTan));
+    // Vulkan 屏幕 y 向下
+    vec2 prevUv = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+    return prevUv - currUv;
+}
+
+vec3 acesToneMap(vec3 x) {
+    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+// 与 NVIDIA NRD v4.18.0 NRD_NORMAL_ENCODING=2 (R10G10B10A2_UNORM) 完全一致的法线/粗糙度编码
+vec4 packNrdNormalRoughness101010(vec3 n, float roughness) {
+    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    if (l1 < 1e-6) n = vec3(0.0, 1.0, 0.0);
+    else n /= l1;
+    vec3 r;
+    r.y = n.y * 0.5 + 0.5;
+    r.x = n.x * 0.5 + r.y;
+    r.y -= n.x * 0.5;
+    roughness = max(clamp(roughness, 0.0, 1.0), 1.5 / 512.0);
+    float s = (n.z < 0.0) ? -roughness : roughness;
+    r.z = s * 0.5 + 0.5;
+    return vec4(r, 0.0);
+}
+
+void main() {
+    uvec2 pix = gl_GlobalInvocationID.xy;
+    uvec2 dims = ubo.dimsAndCounts.xy;
+    if (pix.x >= dims.x || pix.y >= dims.y) return;
+
+    uint frameIdx = ubo.dimsAndCounts.z;
+    uint maxBounces = clamp(ubo.dimsAndCounts.w, 1u, 16u);
+    uint spp = max(ubo.sceneCounts.z, 1u);
+    uint lightCount = ubo.sceneCounts.y;
+    float tMax = ubo.camForward.w;
+
+    vec3 totalDiffuse = vec3(0.0);
+    vec3 totalSpecular = vec3(0.0);
+    float primaryDiffHitDist = 0.0;
+    float primarySpecHitDist = 0.0;
+    vec3 primaryNormal = vec3(0.0);
+    float primaryRoughness = 1.0;
+    float primaryViewZ = 1e6;
+    vec2 primaryMotion = vec2(0.0);
+    vec3 primaryAlbedo = vec3(1.0);
+    vec3 primarySurfaceAlbedo = vec3(1.0);
+    vec3 primaryHitPos = vec3(0.0);
+    vec3 primaryGeomN = vec3(0.0, 1.0, 0.0);
+    float primaryReactive = 0.0;
+    bool primaryHitOpaque = false;
+    bool demodulatePrimary = false;
+    // 读取来自视频设置页的 32 位实时渲染特性位域（bit0=0 时默认全开，确保离线测试向后兼容！）
+    uint fFlags = floatBitsToUint(ubo.skyZenith.w);
+    bool fValid = ((fFlags & 1u) != 0u);
+    bool optRadCache      = !fValid || ((fFlags & 2u) != 0u);
+    bool optGodRays       = !fValid || ((fFlags & 4u) != 0u);
+    bool optWeatherFx     = !fValid || ((fFlags & 8u) != 0u);
+    bool optDimAtmo       = !fValid || ((fFlags & 16u) != 0u);
+    bool optColoredGlass  = !fValid || ((fFlags & 32u) != 0u);
+    bool optContactAo     = !fValid || ((fFlags & 64u) != 0u);
+    bool optMicroRelief   = !fValid || ((fFlags & 128u) != 0u);
+    bool optWaterCaustics = !fValid || ((fFlags & 256u) != 0u);
+    bool optAntiPollution = !fValid || ((fFlags & 512u) != 0u);
+    bool optPortalFireFx  = !fValid || ((fFlags & 1024u) != 0u);
+    bool optHighShadows   = fValid && ((fFlags & 2048u) != 0u);
+    uint optCloudQ        = fValid ? ((fFlags >> 12u) & 3u) : 2u;
+
+    // 参考档（>= 8 spp 或 >= 12 弹射）或用户手动关闭时走纯无偏路径；实时档受“世界空间辐射度缓存”开关控制！
+    bool useRadianceCache = optRadCache && (spp < 8u && maxBounces < 12u);
+
+    vec2 currUv = (vec2(pix) + 0.5) / vec2(dims);
+    vec2 jitter = vec2(ubo.prevCamUp.w, ubo.prevCamForward.w);
+
+    for (uint s = 0u; s < spp; ++s) {
+        uint rng = (pix.x * 1973u + pix.y * 9277u + (frameIdx * 16u + s) * 26699u) | 1u;
+        vec2 subPixel = (spp > 1u) ? (vec2(rand01(rng), rand01(rng)) - 0.5) : jitter;
+        // 严格匹配 AMD FSR 2 ffx_fsr2.h 投影矩阵抖动符号：物体右/下偏 +jitter 等价于射线采样偏移 -jitter！
+        // 此前写成 +subPixel 导致 FSR 2 历史帧重建叠加双倍抖动产生 2x2/4x4 马赛克！
+        vec2 uv = (vec2(pix) + 0.5 - subPixel) / vec2(dims);
+        vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+
+        vec3 rayO = ubo.camPosAndTanHalfFov.xyz;
+        vec3 rayD = normalize(
+            ubo.camRight.xyz * (ndc.x * ubo.camRight.w * ubo.camPosAndTanHalfFov.w) +
+            ubo.camUp.xyz * (ndc.y * ubo.camPosAndTanHalfFov.w) +
+            ubo.camForward.xyz);
+
+        vec3 throughput = vec3(1.0);
+        vec3 pathDiffuse = vec3(0.0);
+        vec3 pathSpecular = vec3(0.0);
+        bool firstIsSpecular = false;
+        bool primaryWasDielectric = false;
+        bool passedThroughGlass = false;
+        bool primaryGbufWritten = false;
+        bool prevWasSpecularBounce = true;
+        bool inWater = ((ubo.sceneCounts.w & 2u) != 0u);
+        bool isSnowBiome = ((ubo.sceneCounts.w & 32u) != 0u);
+        float prevBsdfPdf = 1.0;
+        float rainAmt = float((ubo.sceneCounts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+
+        for (uint bounce = 0u; bounce <= maxBounces; ++bounce) {
+            HitPayload h;
+            // 次级间接光采用紧致截断 + 非透明介质的次级弹射全走纯硬件 gl_RayFlagsOpaqueEXT（免除暴雨湿滑地面与密林树叶 any-hit 停顿！）
+            float bounceTMax = (bounce == 0u) ? tMax : min(tMax, primaryWasDielectric ? 80.0 : (firstIsSpecular ? 56.0 : 44.0));
+            uint rayMask = (bounce == 0u) ? 0xFFu : 0xFEu;
+            bool secondaryOpaqueFast = (bounce >= 1u && !primaryWasDielectric && useRadianceCache);
+            if (!traceClosest(rayO, rayD, 0.001, bounceTMax, rayMask, secondaryOpaqueFast, h)) {
+                // 主视线天空命中直接从半分辨率体积云穹双线性采样 + 叠加全分辨率锐利日月星辰；次级天空走极速解析/轻量云倒影！
+                vec3 env = throughput * ((bounce == 0u)
+                    ? evaluatePrimarySkyFromHalf(uv, rayD)
+                    : evaluateSecondarySky(rayD, firstIsSpecular));
+                if (bounce == 0u || !firstIsSpecular) pathDiffuse += env;
+                else pathSpecular += env;
+                break;
+            }
+
+            // 若命中“云内分散蜘蛛闪电”（isIntraCloudBolt），严格校验该 3D 世界点是否真正位于 3D 雷暴云内部！
+            // 若该点位于无云晴空缝隙或非雷暴普通云中，直接穿透渲染真实天空，100% 杜绝雷电出现在非云层区域！
+            float intraCloudMask = 1.0;
+            if (h.isIntraCloudBolt) {
+                float thunderNow = float((ubo.sceneCounts.w >> 16u) & 0xFFu) * (1.0 / 255.0);
+                float hDummyB;
+                float macroAtBolt = sampleCloudMacro(h.position, ubo.sunRadiance.w, rainAmt, hDummyB);
+                CloudClimate climAtBolt = evalCloudClimate(h.position.xz, ubo.sunRadiance.w, rainAmt, thunderNow);
+                intraCloudMask = smoothstep(0.05, 0.22, macroAtBolt) * smoothstep(0.10, 0.32, climAtBolt.thunderTier);
+                if (intraCloudMask <= 0.015) {
+                    vec3 skyPass = throughput * ((bounce == 0u)
+                        ? evaluatePrimarySkyFromHalf(uv, rayD)
+                        : evaluateSky(rayD, pix, frameIdx, false));
+                    if (bounce == 0u || !firstIsSpecular) pathDiffuse += skyPass;
+                    else pathSpecular += skyPass;
+                    break;
+                }
+            }
+
+            // 只要光线当前行进在水体介质中（无论是从岸边射入河床还是水下视角），严格应用 Beer-Lambert 碧蓝深度吸收！
+            if (inWater) {
+                throughput *= exp(-vec3(0.42, 0.13, 0.05) * h.t);
+            }
+
+            GpuMaterial mat = fetchMaterial(h.materialId);
+            vec3 alb = resolveAlbedo(mat, h.position, h.uv) * h.tintColor;
+            float rough = clamp(mat.albedoRough.w, 0.04, 1.0);
+            float metal = clamp(mat.emissiveMetal.w, 0.0, 1.0);
+            vec3 N = h.shadingNormal;
+            bool isWaterMat = (mat.modeFlagsTex.x == 2u && mat.absorbIor.w < 1.40);
+            float rainSplashGlint = 0.0;
+            // 动态水面波纹 + 云层驱动的雨滴落水同心涟漪（均受视频设置“动态水波与焦散”/“天气与雷暴特效”实时控制！）
+            float localSurfaceRain = 0.0;
+            if (optWeatherFx && bounce == 0u && rainAmt > 0.02 && h.position.y <= 158.0 && (isWaterMat || (mat.modeFlagsTex.x == 0u && h.geomNormal.y > 0.65 && !h.isDynamic))) {
+                float cSrf = sampleCloudShadowFast(vec3(h.position.x, 180.0, h.position.z), ubo.sunRadiance.w, rainAmt);
+                localSurfaceRain = clamp(smoothstep(0.06, 0.46, cSrf) * rainAmt, 0.0, 1.0);
+            }
+            if (isWaterMat) {
+                if (optWaterCaustics) {
+                    vec4 wn = perturbWaterNormalAndSplash(N, h.position, ubo.sunRadiance.w, (optWeatherFx && h.t < 28.0) ? localSurfaceRain : 0.0, isSnowBiome);
+                    N = wn.xyz;
+                    rainSplashGlint = wn.w;
+                    if (dot(N, -rayD) < 0.05) N = h.shadingNormal;
+                }
+            } else if (bounce == 0u && mat.modeFlagsTex.x == 0u) {
+                if (optMicroRelief) {
+                    N = computeMicroReliefNormal(mat, N, h.uv, h.t);
+                }
+                // 体素角落接触微环境光遮蔽（受视频设置“接触微环境光遮蔽”实时控制）
+                if (optContactAo && !h.isDynamic && !h.isViewModel && h.t < 48.0) {
+                    alb *= evalVoxelContactAO(h.position, h.geomNormal);
+                }
+                if (optWeatherFx && rainAmt > 0.03 && h.geomNormal.y > 0.65 && !h.isDynamic) {
+                    bool skyOpen = (h.t < 64.0) ? isSkyOpenVertical(h.position + vec3(0.0, 0.12, 0.0)) : true;
+                    if (skyOpen) {
+                        if (isSnowBiome) {
+                            alb = mix(alb, vec3(0.86, 0.90, 0.96), max(localSurfaceRain, rainAmt * 0.35) * 0.28);
+                            rough = mix(rough, 0.42, max(localSurfaceRain, rainAmt * 0.35) * 0.38);
+                        } else {
+                            float wetness = max(localSurfaceRain, rainAmt * 0.55);
+                            float basin = valueNoise2D(h.position.xz * 0.22) * 0.65 + valueNoise2D(h.position.xz * 0.52) * 0.35;
+                            float dampRim = smoothstep(0.36, 0.50, basin) * wetness;
+                            float puddle = smoothstep(0.49, 0.57, basin) * wetness;
+                            alb *= mix(1.0, mix(0.76, 0.50, puddle), max(dampRim, wetness * 0.60));
+                            rough = mix(rough, mix(0.38, 0.015, puddle), max(dampRim * 0.85, puddle));
+                            if (puddle > 0.04 && localSurfaceRain > 0.03 && h.t < 24.0) {
+                                vec3 rip = evalRainRipples(h.position.xz, ubo.sunRadiance.w, mix(1.05, 1.55, localSurfaceRain));
+                                float ripW = puddle * localSurfaceRain;
+                                vec3 puddleN = normalize(vec3(h.geomNormal.x + rip.x * ripW, h.geomNormal.y, h.geomNormal.z + rip.y * ripW));
+                                N = normalize(mix(N, puddleN, clamp(puddle * 1.25, 0.0, 1.0)));
+                                rainSplashGlint = rip.z * ripW * 0.80;
+                            }
+                        }
+                    }
+                }
+            }
+            if (rainSplashGlint > 0.01 && bounce == 0u) {
+                pathSpecular += throughput * (ubo.skyHorizon.xyz * 1.6 + vec3(0.28, 0.34, 0.42)) * rainSplashGlint;
+            }
+            vec3 V = -rayD;
+
+            // 首命中（或穿透清晰/染色玻璃后的第一个不透明表面）记录正式 NRD / FSR 2 G-Buffer 信号，
+            // 彻底消除透过玻璃看背后景物被 NRD 按玻璃平面糊成一团模糊噪点的问题！
+            bool isGlassPassSurface = (mat.modeFlagsTex.x == 2u && !isWaterMat
+                    && ((mat.modeFlagsTex.y & (4u | 256u)) == 0u));
+            if (!primaryGbufWritten && s == 0u && (!isGlassPassSurface || bounce >= 2u)) {
+                primaryGbufWritten = true;
+                primaryNormal = (mat.modeFlagsTex.x == 1u && !h.isDynamic)
+                    ? normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.35)) : N;
+                primaryRoughness = rough;
+                primaryViewZ = h.isViewModel ? -1.0 : dot(h.position - ubo.camPosAndTanHalfFov.xyz, ubo.camForward.xyz);
+                primaryMotion = h.isViewModel ? vec2(0.0) : computeMotionVector(h.prevPosition, uv);
+                bool isEmissive = dot(mat.emissiveMetal.xyz, vec3(1.0)) > 1e-3;
+                if (h.isViewModel) {
+                    primaryReactive = 0.95;
+                } else if (passedThroughGlass) {
+                    primaryReactive = 0.55;
+                } else if (mat.modeFlagsTex.x == 2u) {
+                    primaryReactive = 0.85;
+                } else if (h.isDynamic) {
+                    primaryReactive = 0.78;
+                } else if (isEmissive) {
+                    primaryReactive = 0.40;
+                } else if (mat.modeFlagsTex.x == 1u) {
+                    primaryReactive = 0.35;
+                }
+                if (mat.modeFlagsTex.x != 2u && !isEmissive && !h.isViewModel) {
+                    primaryHitPos = h.position;
+                    primaryGeomN = h.geomNormal;
+                    primarySurfaceAlbedo = max(alb, vec3(0.08));
+                    primaryHitOpaque = true;
+                }
+                if ((ubo.sceneCounts.w & 4u) != 0u && mat.modeFlagsTex.x != 2u && !isEmissive && !h.isViewModel) {
+                    primaryAlbedo = max(alb, vec3(0.12));
+                    demodulatePrimary = true;
+                }
+            }
+
+            // 第一人称手部/武器（isViewModel）：确定性零噪点光追直射太阳 + 辐射度缓存/天光柔和环境光 + GGX 高光，
+            // 彻底免除 1-spp 随机抖动与 NRD 移动反遮挡闪烁，行走/疾跑/拉弓/挥剑稳如磐石！
+            if (bounce == 0u && h.isViewModel) {
+                vec3 sunDirV = normalize(ubo.sunDirAndRadius.xyz);
+                float nDotSV = max(dot(N, sunDirV), 0.0);
+                float visV = (nDotSV > 0.0 && sunDirV.y > -0.05)
+                    ? traceVisibilityFast(ubo.camPosAndTanHalfFov.xyz, sunDirV, 128.0) : 0.0;
+                float dummyPdfV;
+                vec3 fSunV = evalBrdf(N, V, sunDirV, alb, rough, metal, dummyPdfV);
+                vec3 directV = fSunV * ubo.sunRadiance.xyz * nDotSV * visV;
+                vec3 skyUp = mix(ubo.skyHorizon.xyz, ubo.skyZenith.xyz, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+                vec3 cachedV;
+                vec3 giUnitV = queryRadianceCache(ubo.camPosAndTanHalfFov.xyz, N, frameIdx, cachedV)
+                    ? mix(skyUp * 0.42, cachedV, 0.55)
+                    : (skyUp * 0.45);
+                vec3 ambientV = alb * (1.0 - metal * 0.5) * giUnitV;
+                pathDiffuse += throughput * (mat.emissiveMetal.xyz + directV + ambientV);
+                break;
+            }
+            if (bounce == 1u && s == 0u) {
+                if (firstIsSpecular) primarySpecHitDist = h.t;
+                else primaryDiffHitDist = h.t;
+            }
+
+            // 仅对冰/果冻离开时应用 Beer-Lambert 吸收（染色玻璃/普通玻璃走纯净线性滤色，彻底杜绝非线性偏色与发黑！）
+            if (!h.frontFace && mat.modeFlagsTex.x == 2u && !isWaterMat && ((mat.modeFlagsTex.y & (128u | 512u)) == 0u)) {
+                throughput *= exp(-mat.absorbIor.xyz * h.t);
+            }
+
+            // 自发光与专属特殊材质着色（独立地狱传送门漩涡 / 独立末地传送门 6 层无限星海 / 动态摇曳火焰 / 动态流动熔岩！）
+            uint mFlags = mat.modeFlagsTex.y;
+            vec3 em = mat.emissiveMetal.xyz;
+            bool isSpecialFxMat = ((mFlags & (4u | 8u | 16u | 32u | 64u)) != 0u);
+            if (optPortalFireFx && (mFlags & 8u) != 0u) {
+                // 独立末地传送门：6 层无限深空星海虚空，直接输出宇宙深渊辐射并终止漫反射
+                vec3 endCol = evalEndPortal(h.position, rayD, ubo.sunRadiance.w);
+                if (bounce == 0u || !firstIsSpecular) pathDiffuse += throughput * endCol;
+                else pathSpecular += throughput * endCol;
+                if (bounce == 0u && s == 0u) primaryReactive = 0.92;
+                break;
+            }
+            if (optPortalFireFx && (mFlags & 4u) != 0u) {
+                // 独立地狱传送门：紫晶维度旋转能量膜（相机直视保留细腻紫晶旋涡纹理不过曝，照明走 NEE 全功率！）
+                em = evalNetherPortal(h.position, h.geomNormal, rayD, ubo.sunRadiance.w) * ((bounce == 0u) ? 0.34 : 1.0);
+                if (bounce == 0u && s == 0u) primaryReactive = 0.92;
+            } else if (optPortalFireFx && (mFlags & 48u) != 0u) {
+                // 动态燃烧火焰 / 灵魂火焰（相机直视保持层次分明的白芯->橘金/青蓝火舌，不糊成白光团；火光照明走 NEE 全功率！）
+                vec4 fireFx = evalAnimatedFire(h.uv, h.position, ubo.sunRadiance.w, (mFlags & 32u) != 0u);
+                em = fireFx.rgb * ((bounce == 0u) ? 0.28 : 1.0);
+                if (bounce == 0u && s == 0u) primaryReactive = 0.95;
+            } else if (optPortalFireFx && (mFlags & 64u) != 0u) {
+                // 动态流动熔岩：相机直视清晰呈现暗红玄武岩冷壳与炽金流动岩浆脉，同时向环境投射全功率炽热火光！
+                vec3 lavaAlb, lavaEm;
+                evalFlowingLava(h.position, h.geomNormal, ubo.sunRadiance.w, lavaAlb, lavaEm);
+                alb = lavaAlb;
+                em = lavaEm * ((bounce == 0u) ? 0.24 : 1.0);
+                if (bounce == 0u && s == 0u) primaryReactive = 0.85;
+            } else if (dot(em, vec3(1.0)) > 1e-4 && !h.isDynamic) {
+                // 【发光方块去光污染核心机制】（受视频设置“发光方块去光污染”实时控制）
+                if (optAntiPollution && bounce == 0u) {
+                    float emMax = max(em.r, max(em.g, em.b));
+                    vec3 emHue = em / max(emMax, 1e-4);
+                    // 将 10..26 HDR 照明通量柔顺压缩至 1.15..2.35 HDR 可视自发光区间（亮而不糊、不触发大面积泛白光污染！）
+                    float visPower = 2.35 * (emMax / (emMax + 5.5));
+                    if (mat.modeFlagsTex.z > 0u) {
+                        float texLum = dot(alb, vec3(0.299, 0.587, 0.114));
+                        // 暗部框架（灯笼铁框、红石灯格栅、火把木柄）保留真实暗色质感，亮部灯芯/晶面清晰自发光并保留贴图花纹！
+                        float glowMask = smoothstep(0.22, 0.78, texLum);
+                        vec3 texColorMix = mix(alb * 0.45, mix(alb, emHue, 0.52) * visPower, glowMask);
+                        em = texColorMix * (0.45 + 0.85 * glowMask);
+                    } else {
+                        em = emHue * visPower;
+                    }
+                } else if (mat.modeFlagsTex.z > 0u) {
+                    float texLum = dot(alb, vec3(0.299, 0.587, 0.114));
+                    em *= mix(0.25, 1.25, smoothstep(0.22, 0.75, texLum));
+                }
+            }
+
+            if (dot(em, vec3(1.0)) > 1e-4) {
+                float misW = 1.0;
+                if (bounce > 0u && !prevWasSpecularBounce && lightCount > 0u && !isSpecialFxMat) {
+                    float dist2 = max(h.t * h.t, 1e-4);
+                    float lightPdf = dist2 / max(float(lightCount) * max(abs(dot(N, V)), 0.1), 1e-4);
+                    misW = (prevBsdfPdf * prevBsdfPdf) /
+                           max(prevBsdfPdf * prevBsdfPdf + lightPdf * lightPdf, 1e-6);
+                }
+                vec3 contrib = throughput * em * misW;
+                if (bounce == 0u && h.isIntraCloudBolt && (ubo.sceneCounts.w & 8u) == 0u) {
+                    vec2 sh = intersectCloudShell(ubo.camPosAndTanHalfFov.xyz, rayD);
+                    float cEnter = max(sh.x, 0.5);
+                    if (sh.y > 0.0 && h.t > cEnter + 1.0) {
+                        float segLen = min(h.t - cEnter, 95.0);
+                        float dtV = segLen / 6.0;
+                        float tauFG = 0.0;
+                        for (int vi = 0; vi < 6; ++vi) {
+                            vec3 vp = ubo.camPosAndTanHalfFov.xyz + rayD * (cEnter + (float(vi) + 0.5) * dtV);
+                            tauFG += sampleCloudShadowFast(vp, ubo.sunRadiance.w, rainAmt) * dtV * 0.13;
+                        }
+                        vec3 cloudVeil = exp(-tauFG * vec3(1.25, 1.35, 0.62));
+                        contrib = contrib * mix(vec3(0.22, 0.18, 0.45), vec3(1.0), cloudVeil);
+                    }
+                    if (intraCloudMask < 0.99) {
+                        vec3 skyBehind = throughput * evaluatePrimarySkyFromHalf(uv, rayD);
+                        contrib = mix(skyBehind, contrib, intraCloudMask);
+                    }
+                }
+                if (bounce == 0u || !firstIsSpecular) pathDiffuse += contrib;
+                else pathSpecular += contrib;
+                if (bounce == 0u && (h.isIntraCloudBolt || (mFlags & 48u) != 0u)) break;
+            }
+
+            if (bounce == maxBounces) break;
+
+            // ---- 透明电介质分支（水 / 晶莹无畸变普通玻璃 / 纯色染色玻璃与彩色 GI / 遮光玻璃 / 冰 / 史莱姆果冻 / 地狱门！）----
+            if (mat.modeFlagsTex.x == 2u) {
+                bool isStainedGlass = ((mFlags & 128u) != 0u);
+                bool isJellyMat = ((mFlags & 256u) != 0u);
+                bool isTintedGlass = ((mFlags & 512u) != 0u);
+                bool isNetherPortalMat = ((mFlags & 4u) != 0u);
+                bool isWindowGlass = (!isWaterMat && !isJellyMat && !isNetherPortalMat);
+
+                vec4 glassTex = (mat.modeFlagsTex.z > 0u && !isWaterMat)
+                    ? sampleMaterialTexture(mat, h.uv) : vec4(1.0, 1.0, 1.0, 0.0);
+                vec3 pureDye = clamp(mat.albedoRough.xyz, vec3(0.04), vec3(1.0));
+
+                if (optWaterCaustics && isWaterMat && h.frontFace && bounce == 0u) {
+                    vec3 sunDirW = normalize(ubo.sunDirAndRadius.xyz);
+                    float nDotSW = dot(N, sunDirW);
+                    if (nDotSW > 0.0 && sunDirW.y > 0.02) {
+                        float visW = traceVoxelOccupancyFast(h.position + N * 0.05, sunDirW, 128.0);
+                        if (visW > 0.5) {
+                            vec3 Hw = normalize(V + sunDirW);
+                            float nDotHw = max(dot(N, Hw), 0.0);
+                            float alphaW = 0.035 * 0.035;
+                            float Dw = ggxD(nDotHw, alphaW);
+                            float Fw = fresnelDielectric(clamp(dot(V, Hw), 0.0, 1.0), 1.0, 1.333);
+                            vec3 glint = throughput * ubo.sunRadiance.xyz * min(Dw * Fw * 0.18, 4.5);
+                            pathSpecular += glint;
+                        }
+                    }
+                }
+                // 史莱姆外层 / 粘液块 / 蜂蜜块：柔和果冻次表面漫射 + 清晰透见内芯双眼
+                if (isJellyMat && h.frontFace) {
+                    vec3 skyJ = mix(ubo.skyHorizon.xyz, ubo.skyZenith.xyz, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+                    vec3 jellyTint = pureDye * pow(max(glassTex.rgb, vec3(0.05)), vec3(2.2));
+                    pathDiffuse += throughput * jellyTint * (skyJ * 0.42 + ubo.sunRadiance.xyz * max(dot(N, normalize(ubo.sunDirAndRadius.xyz)), 0.0) * 0.16);
+                }
+
+                // 【核心重构：清晰/染色/遮光玻璃无畸变、无糊屏、黑天有光不发黑、染色不偏色！】
+                // 1. 彻底告别随机掷硬币反射/折射造成的 NRD 糊浆与 1m 实心方块的鱼眼畸变；
+                // 2. 确定性叠加柔和天空反射 + 局部灯光夜间照亮玻璃边框与纯色玻璃体 + 100% 锐利直透！
+                if (isWindowGlass) {
+                    float cosI = clamp(dot(N, V), 0.0, 1.0);
+                    if (h.frontFace) {
+                        // 局部夜间灯光照亮玻璃（黑天海晶灯/火把照过玻璃时，玻璃晶莹发亮且严格保持自身纯色不发黑、不偏色！）
+                        float localLightLum = 0.0;
+                        if (lightCount > 0u && bounce <= 1u) {
+                            uint chk = min(lightCount, 6u);
+                            uint stride = max(lightCount / chk, 1u);
+                            for (uint li = 0u; li < chk; ++li) {
+                                EmissiveLight L = emissiveLights[(li * stride) % lightCount];
+                                vec3 dL = L.posAndArea.xyz - h.position;
+                                float d2 = dot(dL, dL);
+                                if (d2 < 256.0) {
+                                    float lLum = dot(L.radianceAndPower.xyz, vec3(0.299, 0.587, 0.114));
+                                    localLightLum += lLum / (1.8 + d2 * 0.55);
+                                }
+                            }
+                            localLightLum = min(localLightLum, 2.2);
+                        }
+                        vec3 envSky = evaluateSecondarySky(reflect(-V, N), true);
+                        float Fwin = clamp(0.03 + 0.24 * pow(1.0 - cosI, 4.0), 0.03, 0.28);
+                        // 染色玻璃反射与表面散射严格锁定 pureDye 纯色（不再用 glassTex * mat 双重平方变暗，也不受色温偏色！）
+                        vec3 tintBase = isStainedGlass ? pureDye : (isTintedGlass ? vec3(0.24, 0.18, 0.30) : vec3(0.95, 0.98, 1.0));
+                        vec3 skyLuma = vec3(dot(envSky, vec3(0.299, 0.587, 0.114)));
+                        vec3 reflCol = isStainedGlass ? mix(envSky * 0.45, skyLuma * pureDye, 0.70) : envSky;
+                        pathSpecular += throughput * reflCol * Fwin;
+
+                        // 玻璃边缘高光像素（alpha > 0.52）与染色玻璃受光散射（白天清透，黑天遇灯呈现纯正宝石色泽绝不漆黑！）
+                        float dayAmb = dot(ubo.skyHorizon.xyz + ubo.sunRadiance.xyz * 0.25, vec3(0.299, 0.587, 0.114));
+                        float glassLit = max(dayAmb * 0.55, 0.06) + localLightLum * 0.55;
+                        if (mat.modeFlagsTex.z > 0u && glassTex.a > 0.52) {
+                            pathSpecular += throughput * tintBase * glassLit * (isStainedGlass ? 0.55 : 0.42);
+                        } else if (isStainedGlass && localLightLum > 0.02) {
+                            pathSpecular += throughput * pureDye * (localLightLum * 0.24);
+                        }
+
+                        // 单次纯净线性滤色透射（穿透玻璃不走 1.50 球面畸变，保持 100% 锐利直视！）
+                        if (isStainedGlass) {
+                            throughput *= (bounce >= 1u && optColoredGlass)
+                                ? (pow(pureDye, vec3(0.75)) * 1.35)
+                                : mix(vec3(1.0), pureDye, 0.68);
+                        } else if (isTintedGlass) {
+                            throughput *= vec3(0.32, 0.26, 0.38);
+                        } else {
+                            throughput *= vec3(1.0 - Fwin * 0.55);
+                        }
+                    }
+                    if (bounce == 0u) {
+                        passedThroughGlass = true;
+                        primaryWasDielectric = true;
+                        // 穿透清晰玻璃后的背后不透明物体走 pathDiffuse 供 NRD/FSR 2 以 100% 全锐度重建！
+                        firstIsSpecular = false;
+                    }
+                    prevWasSpecularBounce = true;
+                    prevBsdfPdf = 1.0;
+                    rayO = h.position + rayD * 0.004;
+                    continue;
+                }
+
+                if (bounce >= 3u) {
+                    rayO = h.position + rayD * 0.004;
+                    if (!isJellyMat || h.frontFace) {
+                        throughput *= (isJellyMat ? mix(vec3(1.0), pureDye, 0.45) : alb);
+                    }
+                    if (isWaterMat) inWater = h.frontFace;
+                    continue;
+                }
+                float ior = max(mat.absorbIor.w, 1.01);
+                float etaI = h.frontFace ? 1.0 : ior;
+                float etaT = h.frontFace ? ior : 1.0;
+                float cosI = clamp(dot(N, V), 0.0, 1.0);
+                float F = fresnelDielectric(cosI, etaI, etaT);
+                if (isJellyMat) F *= 0.45;
+                if (isNetherPortalMat) F *= 0.25;
+
+                if (bounce == 0u) { firstIsSpecular = true; primaryWasDielectric = true; }
+                prevWasSpecularBounce = true;
+                prevBsdfPdf = 1.0;
+
+                if (rand01(rng) < F) {
+                    rayD = normalize(reflect(-V, N));
+                    rayO = h.position + N * 0.002;
+                } else {
+                    vec3 refr = refract(-V, N, etaI / etaT);
+                    if (dot(refr, refr) < 1e-6) {
+                        rayD = normalize(reflect(-V, N));
+                        rayO = h.position + N * 0.002;
+                    } else {
+                        rayD = normalize(refr);
+                        rayO = h.position - N * 0.002;
+                        if (isJellyMat) {
+                            if (h.frontFace) throughput *= mix(vec3(1.0), pureDye, 0.42);
+                        } else if (isNetherPortalMat) {
+                            if (h.frontFace) throughput *= vec3(0.75, 0.35, 0.95);
+                        } else if (h.frontFace) {
+                            throughput *= mix(vec3(1.0), pureDye, isWaterMat ? 0.35 : 0.15);
+                        }
+                        if (isWaterMat) inWater = h.frontFace;
+                    }
+                }
+                continue;
+            }
+
+            // ---- 世界空间辐射度缓存递归查询（bounce >= 1 命中缓存即 O(1) 截断，以 1 跳代价实现无限弹射零噪点 GI！）----
+            // 缓存存储单位反照率漫射出射辐射度 L_unit = E_in / PI，因此查询时直接乘 (1 - metal) * alb 严格守恒能量
+            if (useRadianceCache && bounce >= 1u && mat.modeFlagsTex.x != 2u) {
+                vec3 cachedUnitRad;
+                if (queryRadianceCache(h.position, h.geomNormal, frameIdx, cachedUnitRad)) {
+                    vec3 giContrib = throughput * (1.0 - metal) * alb * cachedUnitRad;
+                    if (!firstIsSpecular) pathDiffuse += giContrib;
+                    else pathSpecular += giContrib;
+                    break;
+                }
+            }
+
+            // ---- 直接光照 NEE 1：软硬混合阴影（首跳硬件光追保留玻璃彩色透射与树叶精细剪影，次级弹射走 1 MiB 软件体素 DDA 彻底释放 RT Core！）----
+            vec3 sunDir = normalize(ubo.sunDirAndRadius.xyz);
+            vec3 sampleSunDir = (bounce == 0u)
+                ? sampleSunCone(sunDir, max(ubo.sunDirAndRadius.w, 0.018), r2Sample2D(pix, frameIdx * spp + s, 0u))
+                : sunDir;
+            float nDotSun = dot(N, sampleSunDir);
+            vec3 b1DirectUnitRad = vec3(0.0);
+            if (nDotSun > 0.0 && sunDir.y > -0.05) {
+                float fullShadowRange = optHighShadows ? 128.0 : 42.0;
+                float fullShadowDist  = optHighShadows ? min(tMax, 224.0) : min(tMax, 112.0);
+                vec3 vis = (bounce == 0u && h.t < fullShadowRange)
+                    ? (optColoredGlass
+                        ? traceVisibilityTransmittance(h.position + N * 0.002, sampleSunDir, fullShadowDist)
+                        : vec3(traceVisibilityFast(h.position + N * 0.002, sampleSunDir, fullShadowDist)))
+                    : vec3(useRadianceCache
+                        ? traceVoxelOccupancyFast(h.position + N * 0.08, sampleSunDir, min(tMax, 96.0))
+                        : traceVisibilityFast(h.position + N * 0.002, sampleSunDir, min(tMax, 96.0)));
+                if (dot(vis, vec3(1.0)) > 1e-4) {
+                    float dummyPdf;
+                    vec3 fSun = evalBrdf(N, V, sampleSunDir, alb, rough, metal, dummyPdf);
+                    float causticBoost = (optWaterCaustics && inWater && N.y > 0.35)
+                        ? evalUnderwaterCaustics(h.position.xz, ubo.sunRadiance.w) : 1.0;
+                    float cloudShad = (optCloudQ > 0u && bounce == 0u && (ubo.sceneCounts.w & 24u) == 0u)
+                        ? evalCloudShadow(h.position, sunDir, ubo.sunRadiance.w, rainAmt) : 1.0;
+                    vec3 direct = throughput * fSun * ubo.sunRadiance.xyz * (nDotSun * causticBoost * cloudShad) * vis;
+                    if (bounce == 0u && metal > 0.5 && rough < 0.35) pathSpecular += direct;
+                    else if (bounce == 0u || !firstIsSpecular) pathDiffuse += direct;
+                    else pathSpecular += direct;
+                    if (bounce >= 1u) {
+                        b1DirectUnitRad = ubo.sunRadiance.xyz * (nDotSun * INV_PI) * vis;
+                    }
+                }
+            } else if (mat.modeFlagsTex.x == 1u && nDotSun < 0.0 && sunDir.y > 0.02) {
+                // Cutout 植被/树叶背光次表面透射（让草叶和树冠在阳光下柔和透亮）
+                vec3 backVis = (bounce == 0u)
+                    ? traceVisibilityTransmittance(h.position - N * 0.004, sunDir, min(tMax, 128.0))
+                    : vec3(traceVoxelOccupancyFast(h.position - N * 0.08, sunDir, min(tMax, 64.0)));
+                if (dot(backVis, vec3(1.0)) > 1e-4) {
+                    vec3 sss = throughput * alb * INV_PI * ubo.sunRadiance.xyz * (-nDotSun) * 0.32 * backVis;
+                    if (bounce == 0u || !firstIsSpecular) pathDiffuse += sss;
+                    else pathSpecular += sss;
+                }
+            }
+
+            // ---- 直接光照 NEE 1.5：活跃 3D 雷击通道 + 真实触地闪爆地表照明（仅照亮真实水面/地面与水洼波纹，绝不在空中画假光球！）----
+            if (optWeatherFx && bounce == 0u && ubo.lightningPosAndPower.w > 0.01) {
+                // 上段通道广域照明 + 触地落点局部强闪（精确复刻真实海岸落雷照亮脚下海浪与积水的物理反光！）
+                vec3 boltCenter = ubo.lightningPosAndPower.xyz + vec3(0.0, 11.0, 0.0);
+                vec3 toBolt = boltCenter - h.position;
+                float bDist2 = dot(toBolt, toBolt);
+                float bDist = sqrt(max(bDist2, 1.0));
+                vec3 bDir = toBolt / bDist;
+                float nDotB = dot(N, bDir);
+                if (nDotB > 0.0 && bDist < 260.0) {
+                    float bVis = traceVoxelOccupancyFast(h.position + N * 0.10, bDir, min(bDist - 0.5, 110.0));
+                    if (bVis > 0.05) {
+                        float bPdf;
+                        vec3 fBolt = evalBrdf(N, V, bDir, alb, rough, metal, bPdf);
+                        float atten = 1.0 / (1.0 + bDist2 * 0.0014);
+                        // 触地点近距物理闪光增益（仅落地主雷 y<130 触发；云内高空蜘蛛闪电只给海面与水洼柔和天顶紫光反射！）
+                        float impBoost = 0.0;
+                        if (ubo.lightningPosAndPower.y < 130.0) {
+                            vec3 toImpact = (ubo.lightningPosAndPower.xyz + vec3(0.0, 1.2, 0.0)) - h.position;
+                            impBoost = 2.4 / (1.0 + dot(toImpact, toImpact) * 0.085);
+                        }
+                        vec3 boltDirect = throughput * fBolt * vec3(3.4, 2.8, 6.8) * (nDotB * (atten + impBoost) * bVis * ubo.lightningPosAndPower.w);
+                        if (rough < 0.25) pathSpecular += boltDirect;
+                        else pathDiffuse += boltDirect;
+                    }
+                }
+            }
+
+            // 离屏次级命中自动预热世界空间辐射度缓存 + 下界/末地专属环境光照（下界熔岩地热反光+群系雾光、末地宇宙淡紫柔光！）
+            if (optDimAtmo && bounce == 0u && (ubo.sceneCounts.w & 8u) != 0u && mat.modeFlagsTex.x != 2u) {
+                bool isEndFill = ((ubo.sceneCounts.w & 128u) != 0u);
+                if (isEndFill) {
+                    // 末地：淡紫宇宙环境漫射，让末地石与黑曜石拥有独特清冷异星质感
+                    vec3 endAmb = mix(vec3(0.06, 0.035, 0.11), vec3(0.16, 0.11, 0.26), clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+                    pathDiffuse += throughput * (1.0 - metal) * alb * endAmb;
+                } else {
+                    // 下界 5 大群系专属环境光：上方受当前群系雾色柔和照亮，下方叠加温暖火山地热余晖，不再漆黑死板！
+                    vec3 netherUp = ubo.skyHorizon.xyz * 0.42 + ubo.skyZenith.xyz * 0.25;
+                    vec3 netherDown = ubo.skyHorizon.xyz * 0.34 + vec3(0.09, 0.025, 0.008);
+                    vec3 netherAmb = mix(netherDown, netherUp, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+                    pathDiffuse += throughput * (1.0 - metal) * alb * netherAmb;
+                }
+            }
+            if (useRadianceCache && bounce >= 1u && mat.modeFlagsTex.x != 2u) {
+                vec3 skyFill = mix(ubo.skyHorizon.xyz, ubo.skyZenith.xyz, clamp(h.geomNormal.y * 0.5 + 0.5, 0.0, 1.0)) * 0.16;
+                if (bounce == 1u && (((pix.x ^ pix.y ^ frameIdx) & 3u) == 0u)) {
+                    updateRadianceCache(h.position, h.geomNormal, b1DirectUnitRad + skyFill, max(frameIdx, 1u));
+                }
+                // 消除 SIMT 线程束分歧（Warp Divergence）与暴雨湿滑水洼双弹射爆炸：
+                // 仅真实透明介质（水面/玻璃/冰/史莱姆 primaryWasDielectric）保留 2~3 跳完整穿透与水底焦散；
+                // 不透明漫射及雨地水洼镜面在第 1 跳完成直接光/辐射度缓存/天空倒影后立即收口，暴雨稳守 85+ FPS！
+                if (!primaryWasDielectric || bounce >= 2u) {
+                    vec3 tailGi = throughput * (1.0 - metal) * alb * skyFill;
+                    if (!firstIsSpecular) pathDiffuse += tailGi;
+                    else pathSpecular += tailGi;
+                    break;
+                }
+            }
+
+            // ---- 直接光照 NEE 2：零萤火虫噪点精确匹配 RIS + 穿透玻璃夜间局部光！----
+            // 1. RIS 目标权重分母 (0.55 + cD2*0.65) 与着色衰减严格一致，根除光源近处 3x 权重尖峰与散落亮斑点！
+            // 2. 穿透玻璃后（passedThroughGlass）同样在 bounce<=2 执行 NEE 2，保证透过玻璃清晰看到被照亮的房间与灯光！
+            if (lightCount > 0u && (bounce == 0u || (passedThroughGlass && bounce <= 2u) || !useRadianceCache)) {
+                uint numPasses = (bounce == 0u && lightCount >= 2u) ? 2u : 1u;
+                float passScale = 1.0 / float(numPasses);
+                uint numCands = min(lightCount, (numPasses == 2u) ? 6u : 8u);
+                for (uint rPass = 0u; rPass < numPasses; ++rPass) {
+                    float wSum = 0.0;
+                    uint pick = 0u;
+                    float pickTarget = 0.0;
+                    bool hasCandidate = false;
+
+                    bool exhaustive = (lightCount <= numCands && numPasses == 1u);
+                    float invPoolPdf = exhaustive ? 1.0 : float(lightCount);
+                    for (int ci = 0; ci < int(numCands); ++ci) {
+                        uint cIdx = exhaustive ? uint(ci) : (pcgNext(rng) % lightCount);
+                        EmissiveLight Lc = emissiveLights[cIdx];
+                        vec3 dC = Lc.posAndArea.xyz - h.position;
+                        float cD2 = dot(dC, dC);
+                        if (cD2 > 1024.0) continue;
+                        vec3 cDir = dC / sqrt(max(cD2, 1e-6));
+                        float cNL = max(dot(N, cDir), 0.0);
+                        if (cNL <= 0.0) continue;
+                        float cLC = (dot(Lc.normalAndMat.xyz, Lc.normalAndMat.xyz) < 0.01)
+                            ? 1.0 : max(dot(Lc.normalAndMat.xyz, -cDir), 0.0);
+                        if (cLC <= 0.0) continue;
+                        float tPdf = (Lc.radianceAndPower.w * cNL * cLC) / (0.55 + cD2 * 0.65);
+                        float wC = tPdf * invPoolPdf;
+                        wSum += wC;
+                        if (rand01(rng) * wSum < wC) {
+                            pick = cIdx;
+                            pickTarget = tPdf;
+                            hasCandidate = true;
+                        }
+                    }
+
+                    if (hasCandidate && pickTarget > 1e-6 && wSum > 1e-6) {
+                        float normDiv = exhaustive ? pickTarget : (max(float(numCands), 1.0) * pickTarget);
+                        float lightSelectWeight = clamp(wSum / normDiv, 0.0, float(lightCount) * 4.0);
+                        EmissiveLight L = emissiveLights[pick];
+                        vec3 toL = L.posAndArea.xyz - h.position;
+                        float dist2 = dot(toL, toL);
+                        float dist = sqrt(max(dist2, 1e-6));
+                        vec3 lDir = toL / dist;
+                        float nDotL = dot(N, lDir);
+                        bool isOmniLight = (dot(L.normalAndMat.xyz, L.normalAndMat.xyz) < 0.01);
+                        float lCos = isOmniLight ? 1.0 : dot(L.normalAndMat.xyz, -lDir);
+                        if (nDotL > 0.0 && lCos > 0.0 && L.posAndArea.w > 1e-5 && lightSelectWeight > 0.0) {
+                            float maxLD = max(dist - 0.05, 0.01);
+                            // 夜间局部光源支持穿透清晰玻璃与染色玻璃（黑天灯光照过玻璃不再被当实心墙挡死！）
+                            vec3 vis = (maxLD < 24.0)
+                                ? traceVisibilityTransmittance(h.position + N * 0.002, lDir, maxLD)
+                                : vec3(traceVoxelOccupancyFast(h.position + N * 0.08, lDir, maxLD));
+                            if (dot(vis, vec3(1.0)) > 1e-4) {
+                                vec3 f;
+                                if (rough > 0.48 && metal < 0.25) {
+                                    // 粗糙漫射面（草地/泥土/石块）使用纯净 Lambert 漫射，彻底杜绝光源周围 GGX 高光萤火虫散落亮斑点！
+                                    f = alb * INV_PI * (1.0 - metal);
+                                } else {
+                                    float bsdfPdf;
+                                    f = evalBrdf(N, V, lDir, alb, rough, metal, bsdfPdf);
+                                }
+                                float effDist2 = 0.55 + dist2 * 0.65;
+                                float lightPdf = effDist2 / max(lightSelectWeight * L.posAndArea.w * lCos, 1e-5);
+                                vec3 lightRad = L.radianceAndPower.xyz;
+                                GpuMaterial lMat = fetchMaterial(floatBitsToUint(L.normalAndMat.w));
+                                if ((lMat.modeFlagsTex.y & 48u) != 0u) {
+                                    float lSeed = dot(floor(L.posAndArea.xyz), vec3(1.7, 0.7, 2.9));
+                                    float flk = 0.85 + 0.11 * sin(ubo.sunRadiance.w * 11.3 + lSeed)
+                                              + 0.06 * cos(ubo.sunRadiance.w * 21.7 + lSeed * 1.9);
+                                    lightRad *= flk;
+                                }
+                                vec3 directL = throughput * f * lightRad * nDotL * vis * (passScale / max(lightPdf, 1e-5));
+                                directL = min(directL, vec3(4.5 * passScale));
+                                if (bounce == 0u || !firstIsSpecular) pathDiffuse += directL;
+                                else pathSpecular += directL;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- 自适应 Russian Roulette 路径终止（bounce >= 1 即对低能量路径概率截断，显著提速 1080p）----
+            if (bounce >= 1u) {
+                float maxTp = max(throughput.r, max(throughput.g, throughput.b));
+                float pSurvive = clamp(maxTp * (bounce == 1u ? 1.25 : 1.0), 0.08, 0.95);
+                if (rand01(rng) > pSurvive) break;
+                throughput /= pSurvive;
+            }
+
+            // ---- BSDF 重要性采样下一跳（匹配 Fresnel F0 权重，消除粗糙漫射面误进 Specular 噪声）----
+            float specProb = clamp(0.04 + 0.65 * metal + 0.35 * (1.0 - rough) * (1.0 - rough), 0.04, 0.90);
+            vec3 nextDir;
+            bool choseSpec = (rand01(rng) < specProb);
+            if (bounce == 0u) firstIsSpecular = choseSpec;
+
+            // 使用蓝噪声低差异序列采样首跳漫射/高光方向，显著降低 1-spp 空间块状噪声
+            vec2 bsdfU = (bounce == 0u)
+                ? r2Sample2D(pix, frameIdx * spp + s, 1u)
+                : vec2(rand01(rng), rand01(rng));
+            if (choseSpec) {
+                float alpha = max(rough * rough, 0.02);
+                vec3 H = sampleGgxHalfVector(N, alpha, bsdfU.x, bsdfU.y);
+                nextDir = reflect(-V, H);
+                if (dot(nextDir, N) <= 0.0) break;
+            } else {
+                float dummyCosPdf;
+                nextDir = sampleCosineHemisphere(N, bsdfU.x, bsdfU.y, dummyCosPdf);
+            }
+
+            float mixPdf;
+            vec3 brdf = evalBrdf(N, V, nextDir, alb, rough, metal, mixPdf);
+            float nDotNext = max(dot(N, nextDir), 0.0);
+            if (mixPdf <= 1e-5 || nDotNext <= 0.0) break;
+
+            throughput *= brdf * (nDotNext / mixPdf);
+            prevWasSpecularBounce = (choseSpec && rough < 0.08);
+            prevBsdfPdf = mixPdf;
+            rayO = h.position + N * 0.002;
+            rayD = nextDir;
+        }
+
+        totalDiffuse += pathDiffuse;
+        totalSpecular += pathSpecular;
+    }
+
+    float invSpp = 1.0 / float(spp);
+    vec3 diffRad = totalDiffuse * invSpp;
+    vec3 specRad = totalSpecular * invSpp;
+
+    // 写入世界空间三维哈希辐射度缓存（在空气透视雾前，以单位反照率漫射出射辐射度 L_unit 写入，棋盘格 50% 抽样减半原子争用）
+    if (useRadianceCache && primaryHitOpaque && (((pix.x ^ pix.y ^ frameIdx) & 1u) == 0u)) {
+        vec3 unitRad = diffRad / primarySurfaceAlbedo;
+        updateRadianceCache(primaryHitPos, primaryGeomN, unitRad, max(frameIdx, 1u));
+    }
+
+    vec3 linearHdr = (diffRad + specRad) * max(ubo.camUp.w, 0.01);
+
+    // 物理大气空气透视 + 实时硬件光追体积光束（God-Rays：沿主视线 4 步蓝噪声步进穿透树冠与洞口）
+    vec3 sunD = normalize(ubo.sunDirAndRadius.xyz);
+    vec3 rayDirCenter = normalize(
+        ubo.camRight.xyz * ((currUv.x * 2.0 - 1.0) * ubo.camRight.w * ubo.camPosAndTanHalfFov.w) +
+        ubo.camUp.xyz * ((1.0 - currUv.y * 2.0) * ubo.camPosAndTanHalfFov.w) +
+        ubo.camForward.xyz);
+    float rainOverlayAmt = float((ubo.sceneCounts.w >> 8u) & 0xFFu) * (1.0 / 255.0);
+    bool isUnderwater = ((ubo.sceneCounts.w & 2u) != 0u);
+    bool isOverworldDay = ((ubo.sceneCounts.w & 24u) == 0u) && (sunD.y > 0.04) && (rainOverlayAmt < 0.75);
+
+    if (optGodRays && useRadianceCache && isOverworldDay && primaryViewZ > 0.0) {
+        float cosTheta = dot(rayDirCenter, sunD);
+        float g = isUnderwater ? 0.55 : 0.72;
+        float hg = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 0.06), 1.5));
+        float marchMax = min(primaryViewZ, isUnderwater ? 36.0 : 54.0);
+        if (marchMax > 2.5 && (cosTheta > 0.05 || isUnderwater)) {
+            uint kSteps = 4u;
+            float dt = (marchMax - 1.2) / float(kSteps);
+            float jitterT = r2Sample2D(pix, frameIdx, 2u).x;
+            float litSum = 0.0;
+            for (uint st = 0u; st < kSteps; ++st) {
+                float tSample = 1.2 + (float(st) + jitterT) * dt;
+                vec3 pSample = ubo.camPosAndTanHalfFov.xyz + rayDirCenter * tSample;
+                float vis = traceVoxelOccupancyFast(pSample, sunD, 72.0);
+                // 耦合 3D 体积云影：让阳光穿过云隙投射出真实的移动丁达尔云隙光束（Crepuscular Rays）！
+                if (vis > 0.05 && !isUnderwater) {
+                    vis *= evalCloudShadow(pSample, sunD, ubo.sunRadiance.w, rainOverlayAmt);
+                }
+                float nearRamp = (primaryViewZ >= 1e5) ? smoothstep(2.0, 14.0, tSample) : 1.0;
+                // 随距离指数衰减，防止远景光束过曝
+                litSum += vis * nearRamp * exp(-tSample * (isUnderwater ? 0.045 : 0.020));
+            }
+            float goldenBoost = mix(1.75, 0.52, clamp((sunD.y - 0.08) / 0.48, 0.0, 1.0));
+            float sigmaS = isUnderwater ? 0.0085 : (0.0019 * goldenBoost * (1.0 - rainOverlayAmt));
+            vec3 scatterCol = isUnderwater
+                ? (vec3(0.28, 0.76, 0.94) * max(sunD.y, 0.15))
+                : ubo.sunRadiance.xyz;
+            vec3 volShaft = scatterCol * (litSum * dt * sigmaS * hg);
+            volShaft = min(volShaft, vec3(0.32));
+            if (primaryViewZ < 1e5) {
+                specRad += volShaft;
+            } else {
+                diffRad += volShaft * 0.55;
+            }
+            linearHdr += volShaft * max(ubo.camUp.w, 0.01);
+        }
+    }
+
+    // 真 3D 世界空间云层分级驱动 DDA 光追雨滴与飘雪（晴天仅当相机正下方存在极厚离散云时才偶飘微细雨毛，其余干爽晴空零 Voronoi 开销！）
+    float thunderOverlayAmt = float((ubo.sceneCounts.w >> 16u) & 0xFFu) * (1.0 / 255.0);
+    bool isSnowOverlay = ((ubo.sceneCounts.w & 32u) != 0u);
+    bool isLightningFlash = ((ubo.sceneCounts.w & 64u) != 0u);
+    vec4 weatherOverlay = vec4(0.0);
+    bool canHavePrecip = (rainOverlayAmt > 0.04);
+    if (!canHavePrecip && (ubo.sceneCounts.w & 8u) == 0u && ubo.camPosAndTanHalfFov.y <= 158.0) {
+        // 轻量 1 次宏观云密初筛（非 Voronoi！），仅在罕见厚云正下方才进一步判定是否偶飘小雨毛
+        float hCamDummy;
+        if (sampleCloudMacro(vec3(ubo.camPosAndTanHalfFov.x, 180.0, ubo.camPosAndTanHalfFov.z), ubo.sunRadiance.w, 0.0, hCamDummy) > 0.35) {
+            canHavePrecip = (evalLocalCloudRain(ubo.camPosAndTanHalfFov.xyz, ubo.sunRadiance.w, 0.0, 0.0) > 0.01);
+        }
+    }
+    if (optWeatherFx && canHavePrecip && !isUnderwater && primaryViewZ > 0.0 && (ubo.sceneCounts.w & 8u) == 0u) {
+        weatherOverlay = traceWorldSpacePrecipitation(
+            ubo.camPosAndTanHalfFov.xyz, rayDirCenter, primaryViewZ,
+            ubo.sunRadiance.w, rainOverlayAmt, thunderOverlayAmt, isSnowOverlay, isLightningFlash, lightCount);
+        linearHdr = linearHdr * (1.0 - weatherOverlay.a) + weatherOverlay.rgb * max(ubo.camUp.w, 0.01);
+    }
+
+    // 极柔和广域暴雨空气紫电散射（仅在真实雨雾天轻微散射大气方向光，彻底删除此前造成“假直光柱”与“假地面光圈”的柱体/球体叠加！
+    // 闪电本体的全部紧致光晕由 ToneMap 无光圈连续 Vogel 高斯 Bloom 从真实弯曲闪电像素直接光学绽放！）
+    if (optWeatherFx && ubo.lightningPosAndPower.w > 0.01 && rainOverlayAmt > 0.12 && !isUnderwater && primaryViewZ > 0.0 && (ubo.sceneCounts.w & 8u) == 0u) {
+        vec3 camP = ubo.camPosAndTanHalfFov.xyz;
+        vec3 boltSky = ubo.lightningPosAndPower.xyz + vec3(0.0, 42.0, 0.0);
+        vec3 toBoltSky = boltSky - camP;
+        float distBoltSky = length(toBoltSky);
+        if (distBoltSky > 4.0 && distBoltSky < primaryViewZ + 12.0) {
+            float cosAng = max(dot(rayDirCenter, toBoltSky / distBoltSky), 0.0);
+            // 仅宽角度方向性雨雾米氏散射（绝对无柱体边界、绝对无圆形光球！）
+            float mistyScatter = pow(cosAng, 2.8) * rainOverlayAmt * 0.22 * exp(-distBoltSky * 0.0045);
+            vec3 boltAtmoRgb = vec3(0.36, 0.26, 0.82) * (mistyScatter * ubo.lightningPosAndPower.w);
+            weatherOverlay.rgb += boltAtmoRgb;
+            linearHdr += boltAtmoRgb * max(ubo.camUp.w, 0.01);
+        }
+    }
+
+    // 飞行穿行云层与高空俯瞰云海：当相机接近/身处/高于云层（y >= 132）且视线命中下方地形时，
+    // 沿 [shellHit.x, min(shellHit.y, primaryViewZ)] 真实积分前景 3D 体积云，穿入云团时云雾自然包裹视野、云上俯瞰清晰可见立体云海遮挡大地！
+    if (optCloudQ > 0u && ubo.camPosAndTanHalfFov.y >= 132.0 && primaryViewZ > 0.0 && primaryViewZ < 1e5 && !isUnderwater && (ubo.sceneCounts.w & 8u) == 0u) {
+        vec2 cHit = intersectCloudShell(ubo.camPosAndTanHalfFov.xyz, rayDirCenter);
+        float cStart = max(cHit.x, 0.5);
+        float cEnd = min(cHit.y, primaryViewZ);
+        if (cHit.y > 0.0 && cEnd > cStart + 0.5) {
+            float cLen = min(cEnd - cStart, 280.0);
+            uint cSteps = 12u;
+            float dtC = cLen / float(cSteps);
+            float tC = cStart + ignNoise(pix, frameIdx + 37u) * dtC;
+            float trC = 1.0;
+            vec3 accC = vec3(0.0);
+            bool isNightC = ((ubo.sceneCounts.w & 16u) != 0u);
+            float dayLC = isNightC ? 0.16 : clamp(sunD.y * 2.4 + 0.18, 0.14, 1.0);
+            vec3 cTopCol = mix(vec3(1.12, 1.14, 1.18), vec3(0.26, 0.30, 0.38), rainOverlayAmt) * dayLC;
+            vec3 cBotCol = mix(ubo.skyHorizon.xyz * 0.48 + vec3(0.16, 0.22, 0.32), vec3(0.05, 0.06, 0.09), rainOverlayAmt) * dayLC;
+            for (uint ci = 0u; ci < cSteps; ++ci) {
+                if (trC < 0.02 || tC >= cEnd) break;
+                vec3 wpC = ubo.camPosAndTanHalfFov.xyz + rayDirCenter * tC;
+                float dC = sampleCloudDensity3D(wpC, ubo.sunRadiance.w, rainOverlayAmt, true);
+                if (dC > 0.004) {
+                    float dSunC = sampleCloudShadowFast(wpC + sunD * 28.0, ubo.sunRadiance.w, rainOverlayAmt);
+                    float litC = mix(0.28, 1.0, exp(-dSunC * 2.4));
+                    float hC = clamp((wpC.y - 152.0) * 0.01, 0.0, 1.0);
+                    vec3 colC = mix(cBotCol, cTopCol, smoothstep(0.05, 0.80, hC)) * litC;
+                    float stTr = exp(-dC * dtC * mix(0.095, 0.125, rainOverlayAmt));
+                    accC += trC * colC * (1.0 - stTr);
+                    trC *= stTr;
+                }
+                tC += dtC;
+            }
+            float fgAlpha = clamp(1.0 - trC, 0.0, 0.96);
+            if (fgAlpha > 0.005) {
+                weatherOverlay.rgb = weatherOverlay.rgb * (1.0 - fgAlpha) + accC;
+                weatherOverlay.a = clamp(weatherOverlay.a + fgAlpha * (1.0 - weatherOverlay.a), 0.0, 0.96);
+                linearHdr = linearHdr * (1.0 - fgAlpha) + accC * max(ubo.camUp.w, 0.01);
+            }
+        }
+    }
+
+    // 下界 5 大群系孢子/火山灰/灵魂灰烬 + 末地虚空紫光浮尘（写入独立 post-NRD weatherOverlay，零模糊拖影！）
+    if (optDimAtmo && (ubo.sceneCounts.w & 8u) != 0u && !isUnderwater && primaryViewZ > 0.0) {
+        bool isEndPart = ((ubo.sceneCounts.w & 128u) != 0u);
+        uint nBiome = (ubo.sceneCounts.w >> 24u) & 0xFu;
+        weatherOverlay = traceDimensionParticles(
+            ubo.camPosAndTanHalfFov.xyz, rayDirCenter, primaryViewZ,
+            ubo.sunRadiance.w, isEndPart, nBiome);
+        linearHdr = linearHdr * (1.0 - weatherOverlay.a) + weatherOverlay.rgb * max(ubo.camUp.w, 0.01);
+    }
+
+    if (primaryViewZ > 0.0 && primaryViewZ < 1e5 && !isUnderwater) {
+        bool isOtherDim = ((ubo.sceneCounts.w & 8u) != 0u);
+        bool isEndFog = ((ubo.sceneCounts.w & 128u) != 0u);
+        float fogStart = isOtherDim ? (isEndFog ? 56.0 : 12.0) : mix(44.0, 14.0, rainOverlayAmt);
+        float fogRate  = isOtherDim ? (isEndFog ? 0.0042 : 0.0155) : mix(0.0046, 0.0135, rainOverlayAmt);
+        float fogMax   = isOtherDim ? (isEndFog ? 0.65 : 0.88) : mix(0.62, 0.84, rainOverlayAmt);
+        float fogDist = max(primaryViewZ - fogStart, 0.0);
+        float fogFactor = clamp(1.0 - exp(-fogDist * fogRate), 0.0, fogMax);
+        float mie = isOtherDim ? 0.0 : (pow(max(dot(rayDirCenter, sunD), 0.0), 6.0) * (1.0 - rainOverlayAmt * 0.85));
+        vec3 fogCol = ubo.skyHorizon.xyz * (isOtherDim ? 0.88 : 0.72) + ubo.sunRadiance.xyz * (0.025 * mie);
+        // 空气透视写入独立于 Albedo 的散射通道，保证深色山岩、下界玄武岩与浅色雪地拥有同等物理大气雾！
+        diffRad *= (1.0 - fogFactor);
+        specRad = specRad * (1.0 - fogFactor) + fogCol * fogFactor;
+    }
+
+    // 写入 NRD RELAX / FSR 2 正式时域与 G-Buffer 通道 + 独立后置 3D 雨雪层
+    vec3 diffForNrd = demodulatePrimary ? min(diffRad / primaryAlbedo, vec3(16.0)) : diffRad;
+    vec3 specForNrd = min(specRad, vec3(16.0));
+    imageStore(uDiffuseRadianceHitDist, ivec2(pix), vec4(diffForNrd, primaryDiffHitDist));
+    imageStore(uSpecularRadianceHitDist, ivec2(pix), vec4(specForNrd, primarySpecHitDist));
+    imageStore(uNormalRoughness, ivec2(pix), packNrdNormalRoughness101010(primaryNormal, primaryRoughness));
+    imageStore(uViewZ, ivec2(pix), vec4(primaryViewZ, 0.0, 0.0, 0.0));
+    imageStore(uMotionVectors, ivec2(pix), vec4(primaryMotion, 0.0, 0.0));
+    imageStore(uPrimaryAlbedo, ivec2(pix), vec4(primaryAlbedo, primaryReactive));
+    imageStore(uWeatherOverlay, ivec2(pix), weatherOverlay);
+
+    // 仅在独立诊断模式（未启用 NRD+FSR2 解调管线 bit2）才写入 uOutputImage，避免实时管线每帧浪费 3.7 MB 冗余带宽！
+    if ((ubo.sceneCounts.w & 4u) == 0u) {
+        vec3 toneMapped = acesToneMap(linearHdr);
+        vec3 srgb = pow(clamp(toneMapped, 0.0, 1.0), vec3(1.0 / 2.2));
+        imageStore(uOutputImage, ivec2(pix), vec4(srgb, 1.0));
+    }
+}

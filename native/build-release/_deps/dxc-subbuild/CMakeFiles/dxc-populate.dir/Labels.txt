@@ -1,0 +1,14 @@
+# Target labels
+ dxc-populate
+# Source files and their labels
+D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/CMakeFiles/dxc-populate
+D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/CMakeFiles/dxc-populate.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/CMakeFiles/dxc-populate-complete.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-build.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-configure.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-download.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-install.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-mkdir.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-patch.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-test.rule
+D:/code/minecraft-pathtracer/native/build-release/_deps/dxc-subbuild/dxc-populate-prefix/src/dxc-populate-stamp/dxc-populate-update.rule
